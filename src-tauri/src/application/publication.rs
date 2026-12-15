@@ -1555,13 +1555,18 @@ fn publication_destination(
         return Ok(Some(fallback));
     };
     if trusted_pages::active(root)? {
-        let matches = trusted_pages::knowledge_paths(root)?
-            .into_iter()
-            .filter(|path| {
-                read_knowledge_header(path)
+        // Two matching identities are already ambiguous. Continue checking
+        // trusted records without retaining a path for every page in memory.
+        let mut matches = Vec::new();
+        trusted_pages::visit_knowledge_paths(root, |path| {
+            if matches.len() < 2
+                && read_knowledge_header(&path)
                     .is_ok_and(|candidate| candidate.page_id == header.page_id)
-            })
-            .collect::<Vec<_>>();
+            {
+                matches.push(path);
+            }
+            Ok(())
+        })?;
         return match matches.as_slice() {
             [path] => Ok(Some(path.clone())),
             [] if entry.expected.is_none() && !fallback.exists() => Ok(Some(fallback)),

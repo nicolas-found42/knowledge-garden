@@ -1,4 +1,70 @@
 use super::*;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+/// A private scratch database holds only the ordered inventory. The resumable
+/// generation and its cursor remain in the collection index. BLOB paths retain
+/// non-UTF-8 names for the legacy reader and compare in byte order.
+pub(super) struct PageInventory {
+    db: Connection,
+    count: usize,
+}
+
+impl PageInventory {
+    pub(super) fn scan(app: &Application) -> Result<Self> {
+        let mut db = Connection::open("")?;
+        db.execute_batch(
+            "PRAGMA cache_size=-1024; PRAGMA temp_store=FILE;
+             CREATE TABLE candidates(path BLOB PRIMARY KEY, page_id TEXT NOT NULL) WITHOUT ROWID;
+             CREATE INDEX by_identity ON candidates(page_id);
+             CREATE TABLE ordered_pages(ordinal INTEGER PRIMARY KEY, path BLOB NOT NULL);",
+        )?;
+        let tx = db.transaction()?;
+        {
+            let mut insert = tx.prepare("INSERT INTO candidates VALUES (?1, ?2)")?;
+            app.visit_knowledge_candidates(|path| {
+                app.ensure_running()?;
+                if let Ok(header) = read_knowledge_header(&path) {
+                    insert.execute(params![path.as_os_str().as_bytes(), header.page_id])?;
+                }
+                Ok(())
+            })?;
+        }
+        let count = tx.execute(
+            "INSERT INTO ordered_pages(path) SELECT path FROM candidates
+             WHERE page_id NOT IN (SELECT page_id FROM candidates GROUP BY page_id HAVING count(*)>1)
+             ORDER BY path", [],
+        )?;
+        tx.commit()?;
+        Ok(Self { db, count })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.count
+    }
+
+    fn get(&self, index: usize) -> Result<Option<PathBuf>> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT path FROM ordered_pages WHERE ordinal=?1")?;
+        if index >= self.count {
+            return Ok(None);
+        }
+        let ordinal = i64::try_from(index + 1)
+            .map_err(|_| GardenError::Invalid("Page inventory is too large.".into()))?;
+        let bytes: Option<Vec<u8>> = statement
+            .query_row([ordinal], |row| row.get(0))
+            .optional()?;
+        Ok(bytes.map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes))))
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = Result<PathBuf>> + '_ {
+        (0..self.count).map(|index| {
+            self.get(index)?.ok_or_else(|| {
+                GardenError::Invalid("Page inventory changed during rebuild.".into())
+            })
+        })
+    }
+}
 
 const PAGE_LOOKUP_VERSION: &[u8] = b"page-lookup-v1";
 const PAGE_LOOKUP_BATCH: usize = 128;
@@ -8,10 +74,11 @@ fn add_field(digest: &mut Sha256, value: &str) {
     digest.update(value.as_bytes());
 }
 
-fn lookup_digest(paths: &[PathBuf]) -> Result<Option<String>> {
+fn lookup_digest(paths: &PageInventory) -> Result<Option<String>> {
     let mut digest = Sha256::new();
     digest.update(PAGE_LOOKUP_VERSION);
-    for path in paths {
+    for path in paths.iter() {
+        let path = &path?;
         let Some(path_text) = path.to_str() else {
             return Ok(None);
         };
@@ -25,7 +92,7 @@ fn lookup_digest(paths: &[PathBuf]) -> Result<Option<String>> {
 fn staged_prefix_matches(
     index: &Connection,
     generation: &str,
-    paths: &[PathBuf],
+    paths: &PageInventory,
     cursor: usize,
 ) -> Result<bool> {
     let mut statement = index.prepare(
@@ -33,6 +100,7 @@ fn staged_prefix_matches(
     )?;
     let mut rows = statement.query([generation])?;
     for path in paths.iter().take(cursor) {
+        let path = &path?;
         let Some(row) = rows.next()? else {
             return Ok(false);
         };
@@ -53,7 +121,7 @@ fn staged_prefix_matches(
 impl Application {
     pub(super) fn prepare_page_lookup_stage(
         &mut self,
-        paths: &[PathBuf],
+        paths: &PageInventory,
     ) -> Result<Option<String>> {
         let Some(digest) = lookup_digest(paths)? else {
             return Ok(None);
@@ -128,7 +196,7 @@ impl Application {
                 if pruned != 0 {
                     continue;
                 }
-                let Some(path) = paths.get(cursor) else {
+                let Some(ref path) = paths.get(cursor)? else {
                     finished = true;
                     break;
                 };
@@ -155,7 +223,7 @@ impl Application {
                 ));
             }
         }
-        let current_paths = self.knowledge_paths()?;
+        let current_paths = PageInventory::scan(self)?;
         if lookup_digest(&current_paths)?.as_deref() != Some(digest.as_str())
             || !staged_prefix_matches(&self.index, &generation, paths, paths.len())?
         {

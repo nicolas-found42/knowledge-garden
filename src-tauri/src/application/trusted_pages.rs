@@ -218,7 +218,8 @@ pub(super) fn read_active_or_original(path: &Path, max: u64) -> Result<Vec<u8>> 
 }
 
 pub(super) fn has_record(root: &Path, relative: &Path) -> bool {
-    fs::symlink_metadata(record_path(root, relative)).is_ok_and(|entry| entry.is_file())
+    relative.to_str().is_some()
+        && fs::symlink_metadata(record_path(root, relative)).is_ok_and(|entry| entry.is_file())
 }
 
 fn record_path(root: &Path, relative: &Path) -> PathBuf {
@@ -297,11 +298,24 @@ fn retain_untracked_page(root: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn knowledge_paths(root: &Path) -> Result<Vec<PathBuf>> {
-    let records = root.join(".recovery/trusted-pages/records");
+#[cfg(test)]
+fn knowledge_paths(root: &Path) -> Result<Vec<PathBuf>> {
     let mut result = Vec::new();
+    visit_knowledge_paths(root, |path| {
+        result.push(path);
+        Ok(())
+    })?;
+    result.sort();
+    Ok(result)
+}
+
+pub(super) fn visit_knowledge_paths(
+    root: &Path,
+    mut visit: impl FnMut(PathBuf) -> Result<()>,
+) -> Result<()> {
+    let records = root.join(".recovery/trusted-pages/records");
     if !records.is_dir() {
-        return Ok(result);
+        return Ok(());
     }
     for entry in fs::read_dir(records)? {
         let entry = entry?;
@@ -316,12 +330,13 @@ pub(super) fn knowledge_paths(root: &Path) -> Result<Vec<PathBuf>> {
             && record.path.extension().is_some_and(|ext| ext == "md")
         {
             read(root, &record.path)?;
-            result.push(root.join(record.path));
+            // A second copy of a record cannot add a duplicate path. The
+            // canonical record was verified by read and will be visited once.
+            if entry.path() == record_path(root, &record.path) {
+                visit(root.join(record.path))?;
+            }
         }
     }
-    result.sort();
-    result.dedup();
-    let tracked = result.iter().cloned().collect::<HashSet<_>>();
     let mut directories = vec![root.join("pages")];
     while let Some(directory) = directories.pop() {
         if !directory.is_dir() {
@@ -334,13 +349,18 @@ pub(super) fn knowledge_paths(root: &Path) -> Result<Vec<PathBuf>> {
                 directories.push(entry.path());
             } else if kind.is_file()
                 && entry.path().extension().is_some_and(|ext| ext == "md")
-                && !tracked.contains(&entry.path())
+                && !has_record(
+                    root,
+                    entry.path().strip_prefix(root).map_err(|_| {
+                        GardenError::Invalid("Knowledge path escaped collection.".into())
+                    })?,
+                )
             {
                 retain_untracked_page(root, &entry.path())?;
             }
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 fn source_seed(root: &Path, relative: &Path) -> Result<Option<BundleSeed>> {

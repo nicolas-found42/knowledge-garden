@@ -2866,12 +2866,14 @@ impl Application {
         Ok(locations)
     }
 
-    fn all_knowledge_candidates(&self) -> Result<Vec<PathBuf>> {
+    fn visit_knowledge_candidates(
+        &self,
+        mut visit: impl FnMut(PathBuf) -> Result<()>,
+    ) -> Result<()> {
         if trusted_pages::active(&self.root)? {
-            return trusted_pages::knowledge_paths(&self.root);
+            return trusted_pages::visit_knowledge_paths(&self.root, visit);
         }
         let mut directories = vec![self.root.join("pages")];
-        let mut paths = Vec::new();
         while let Some(directory) = directories.pop() {
             if !directory.is_dir() {
                 continue;
@@ -2883,20 +2885,21 @@ impl Application {
                     directories.push(entry.path());
                 } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "md")
                 {
-                    paths.push(entry.path());
+                    visit(entry.path())?;
                 }
             }
         }
-        Ok(paths)
+        Ok(())
     }
 
     fn knowledge_paths(&self) -> Result<Vec<PathBuf>> {
         let mut identities = HashMap::<String, Vec<PathBuf>>::new();
-        for path in self.all_knowledge_candidates()? {
+        self.visit_knowledge_candidates(|path| {
             if let Ok(header) = read_knowledge_header(&path) {
                 identities.entry(header.page_id).or_default().push(path);
             }
-        }
+            Ok(())
+        })?;
         let mut paths = identities
             .into_values()
             .filter(|paths| paths.len() == 1)
@@ -2912,9 +2915,9 @@ impl Application {
     ) -> Result<HashMap<String, Option<PathBuf>>> {
         let mut paths = HashMap::new();
         if !wanted.is_empty() {
-            for path in self.all_knowledge_candidates()? {
+            self.visit_knowledge_candidates(|path| {
                 let Ok(header) = read_knowledge_header(&path) else {
-                    continue;
+                    return Ok(());
                 };
                 if wanted.contains(header.page_id.as_str()) {
                     paths
@@ -2922,7 +2925,8 @@ impl Application {
                         .and_modify(|existing| *existing = None)
                         .or_insert(Some(path));
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(paths)
     }
@@ -9197,7 +9201,7 @@ impl Application {
         self.capture_external_knowledge_edits()?;
         // Resolve identities once per generation instead of rescanning every page
         // for each source. Keep the lookup in SQLite so it remains disposable.
-        let knowledge_paths = self.knowledge_paths()?;
+        let knowledge_paths = index_stage::PageInventory::scan(self)?;
         let staged_generation = self.prepare_page_lookup_stage(&knowledge_paths)?;
         let staged_source_versions = self.prepare_source_version_stage()?;
         #[cfg(test)]
@@ -9221,7 +9225,8 @@ impl Application {
                 ));
             }
         } else {
-            for path in &knowledge_paths {
+            for path in knowledge_paths.iter() {
+                let path = &path?;
                 if let Some(path_text) = path.to_str() {
                     let header = read_knowledge_header(path)?;
                     transaction.execute(
@@ -9338,7 +9343,8 @@ impl Application {
         transaction.execute("DELETE FROM collection_source_pages WHERE NOT EXISTS (SELECT 1 FROM sources WHERE sources.source_id=collection_source_pages.source_id)",[])?;
         let pages_dir = self.root.join("pages");
         if pages_dir.is_dir() {
-            for path in &knowledge_paths {
+            for path in knowledge_paths.iter() {
+                let path = &path?;
                 if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
                     continue;
                 }
@@ -13460,6 +13466,28 @@ mod page_lookup_stage_tests {
             location.offset_basis,
             EvidenceOffsetBasis::ExtractedOfficeProjection
         ));
+    }
+
+    #[test]
+    fn page_lookup_inventory_excludes_both_copies_of_an_ambiguous_identity() {
+        let (_temp, mut app, _) = staged_fixture();
+        let root = app.root.clone();
+        let duplicate = fs::read(root.join("pages/1.md")).unwrap();
+        // Simulate two conflicting trusted records left by an interrupted
+        // migration. Ordinary publication resolves the existing identity.
+        let relative = Path::new("pages/also-1.md");
+        fs::write(root.join(relative), &duplicate).unwrap();
+        trusted_pages::record(&root, relative, &duplicate).unwrap();
+        let inventory = index_stage::PageInventory::scan(&app).unwrap();
+        let paths = inventory.iter().collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            paths,
+            vec![root.join("pages/0.md"), root.join("pages/2.md")]
+        );
+        app.rebuild_index().unwrap();
+        assert!(app.open_knowledge_page("page-stage-1").is_err());
+        assert_eq!(fs::read(root.join("pages/1.md")).unwrap(), duplicate);
+        assert_eq!(fs::read(root.join("pages/also-1.md")).unwrap(), duplicate);
     }
 
     #[test]
