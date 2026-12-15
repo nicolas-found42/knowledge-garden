@@ -13,8 +13,8 @@ STARTUP = "clean_restart_of_nine_small_sources_opens_the_reader_promptly"
 # Real Whisper inferences are serial within a runner to bound memory usage.
 SUITES = {
     "collections": {"collection_workflow", "path_exploration", "collection_groups"},
-    "documents": {"pdf_import", "long_text_integration", "photo_import"},
-    "media": {"video_workflow", "watched_directories", "background_lifecycle"},
+    "documents": {"long_text_integration", "photo_import", "watched_directories"},
+    "media": {"video_workflow", "pdf_import", "background_lifecycle"},
     "core": set(),
 }
 AUDIO = {

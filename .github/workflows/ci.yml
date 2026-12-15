@@ -117,8 +117,9 @@ jobs:
             src-tauri/resources/meaning
             src-tauri/container-helper/target/debug
           key: assets-macos26-${{ runner.arch }}-${{ hashFiles('scripts/provision-meaning-assets.sh', 'src-tauri/scripts/provision-audio-assets.sh', 'src-tauri/container-helper/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: assets-macos26-${{ runner.arch }}-
       - name: Restore pinned Whisper weights on an asset cache miss
-        if: steps.assets.outputs.cache-hit != 'true'
+        if: steps.assets.outputs.cache-matched-key == ''
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: src-tauri/resources/audio/ggml-large-v3-turbo.bin

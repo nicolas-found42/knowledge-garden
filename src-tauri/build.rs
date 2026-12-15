@@ -90,28 +90,32 @@ fn main() {
             whisper_helper.display()
         );
         println!("cargo:rerun-if-env-changed=KG_CI_SWIFT_DIR");
-        swift_helper(
-            &out,
-            "media-helper",
-            &[
-                "-parse-as-library",
-                "-O",
-                "-framework",
-                "AVFoundation",
-                "-framework",
-                "Speech",
-                "native/media.swift",
-            ],
-        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| swift_helper(&out, "photo-helper", &["-O", "native/photo.swift"]));
+            scope.spawn(|| {
+                swift_helper(
+                    &out,
+                    "pdf-helper",
+                    &["-O", "-framework", "PDFKit", "native/pdf.swift"],
+                )
+            });
+            swift_helper(
+                &out,
+                "media-helper",
+                &[
+                    "-parse-as-library",
+                    "-O",
+                    "-framework",
+                    "AVFoundation",
+                    "-framework",
+                    "Speech",
+                    "native/media.swift",
+                ],
+            );
+        });
         println!(
             "cargo:rustc-env=KG_MEDIA_HELPER_BIN={}",
             out.join("media-helper").display()
-        );
-        swift_helper(&out, "photo-helper", &["-O", "native/photo.swift"]);
-        swift_helper(
-            &out,
-            "pdf-helper",
-            &["-O", "-framework", "PDFKit", "native/pdf.swift"],
         );
     }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

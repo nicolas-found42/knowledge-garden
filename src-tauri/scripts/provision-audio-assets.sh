@@ -11,7 +11,7 @@ MODEL_NAME=ggml-large-v3-turbo.bin
 MODEL_SHA256=1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69
 MODEL_URL=https://huggingface.co/ggerganov/whisper.cpp/resolve/98aa99a0a9db05ae2342309f5096248665f7cba3/ggml-large-v3-turbo.bin
 SOURCE_REVISION=371b5a7561823ab2bb32142d2751e35e7534727b
-BUILD_SIGNATURE="$SOURCE_REVISION|arm64|static|metal|embedded-metal|release"
+BUILD_SIGNATURE="$SOURCE_REVISION|arm64|static|metal|embedded-metal|apple-blas|release"
 
 git -C "$REPO_DIR" submodule update --init --recursive src-tauri/vendor/whisper.cpp
 mkdir -p "$ASSET_DIR" "$TAURI_DIR/target"
@@ -43,7 +43,7 @@ if [ ! -x "$ASSET_DIR/whisper-cli" ] || [ "$(cat "$ASSET_DIR/whisper-cli.build-s
     -DBUILD_SHARED_LIBS=OFF \
     -DGGML_METAL=ON \
     -DGGML_METAL_EMBED_LIBRARY=ON \
-    -DGGML_BLAS=OFF \
+    -DGGML_BLAS=ON -DGGML_BLAS_VENDOR=Apple \
     -DWHISPER_BUILD_TESTS=OFF \
     -DWHISPER_BUILD_EXAMPLES=ON \
     -DWHISPER_BUILD_SERVER=OFF
@@ -74,7 +74,7 @@ Model revision: 98aa99a0a9db05ae2342309f5096248665f7cba3
 Model file: $MODEL_NAME
 Model SHA-256: $MODEL_SHA256
 Model license: MIT (upstream model repository)
-Processor build: static arm64, Metal enabled with embedded Metal library
+Processor build: static arm64, embedded Metal library and Apple Accelerate BLAS
 Inference downloads: none
 EOF
 if ! cmp -s "$manifest_temporary" "$ASSET_DIR/ASSET-MANIFEST.txt"; then
