@@ -46,6 +46,23 @@ fn write_preference(path: &Path, enabled: bool) -> Result<(), String> {
     temporary.persist(path).map_err(|e| e.to_string())?;
     Ok(())
 }
+// Keep the OS registration and the next launch's preference in agreement.
+fn change_login(
+    path: &Path,
+    currently_enabled: Result<bool, String>,
+    register: impl Fn(bool) -> Result<(), String>,
+) -> Result<bool, String> {
+    let previous = currently_enabled?;
+    // A new or unreadable schema could have appeared since the menu was built.
+    read_preference(path)?;
+    register(!previous)?;
+    if let Err(error) = write_preference(path, !previous) {
+        register(previous)
+            .map_err(|rollback| format!("{error}. Restoring registration failed: {rollback}"))?;
+        return Err(error);
+    }
+    Ok(!previous)
+}
 fn installed_bundle(app: &AppHandle) -> bool {
     if std::env::var_os("KNOWLEDGE_GARDEN_COLLECTION").is_some() {
         return false;
@@ -207,17 +224,21 @@ pub(super) fn install(
                 eprintln!("Lifecycle: explicit Quit requested; pending work remains resumable.");
                 app.exit(0);
             }
-            "kg-startup" => {
-                let enabled = !app.autolaunch().is_enabled().unwrap_or(false);
-                let result = (if enabled {
-                    app.autolaunch().enable()
-                } else {
-                    app.autolaunch().disable()
-                })
-                .map_err(|e| e.to_string())
-                .and_then(|()| write_preference(&preference_path, enabled));
+            "kg-startup" if eligible => {
+                let result = change_login(
+                    &preference_path,
+                    app.autolaunch().is_enabled().map_err(|e| e.to_string()),
+                    |enabled| {
+                        (if enabled {
+                            app.autolaunch().enable()
+                        } else {
+                            app.autolaunch().disable()
+                        })
+                        .map_err(|e| e.to_string())
+                    },
+                );
                 match result {
-                    Ok(()) => {
+                    Ok(enabled) => {
                         let _ = startup_action.set_checked(enabled);
                         let _ = startup_detail_action.set_text(if enabled {
                             "Login startup registered"
@@ -247,6 +268,32 @@ pub(super) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn login_changes_preserve_unknown_data_and_roll_back_failed_saves() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("login-preference.json");
+        let registered = std::cell::Cell::new(false);
+        let register = |enabled| {
+            registered.set(enabled);
+            Ok(())
+        };
+        assert!(change_login(&path, Err("status unavailable".into()), register).is_err());
+        assert!(!path.exists());
+        assert!(change_login(&path, Ok(false), register).unwrap());
+        assert_eq!(read_preference(&path).unwrap(), Some(true));
+        fs::write(&path, r#"{"schema":2,"enabled":true}"#).unwrap();
+        assert!(change_login(&path, Ok(true), register).is_err());
+        assert!(registered.get());
+        fs::remove_file(&path).unwrap();
+        assert!(change_login(&path, Ok(true), |enabled| {
+            if !enabled {
+                fs::create_dir(&path).unwrap();
+            }
+            register(enabled)
+        })
+        .is_err());
+        assert!(registered.get());
+    }
     #[test]
     fn login_opt_out_survives_restart_and_future_preferences_are_preserved() {
         let temp = tempfile::tempdir().unwrap();

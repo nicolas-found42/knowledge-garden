@@ -116,10 +116,16 @@ impl BackgroundControl {
             .startup_pending
     }
     pub fn set_startup_pending(&self, pending: bool) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .startup_pending = pending;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.startup_pending == pending {
+            return;
+        }
+        state.startup_pending = pending;
+        if !pending {
+            state.recovery_detail = None;
+            state.last_issue = None;
+        }
+        drop(state);
         self.publish();
     }
     pub fn reader_visible(&self, visible: bool) {
@@ -560,7 +566,11 @@ mod startup_status_tests {
         let guard = control.enter();
         assert_eq!(control.status().phase, "recovering");
         assert!(control.startup_pending());
+        control.recovery_progress("Retrying recovery");
+        control.finished_turn(Some("Interrupted startup".into()), false);
         control.set_startup_pending(false);
+        assert_eq!(control.status().recovery_detail, None);
+        assert_eq!(control.status().last_issue, None);
         assert_eq!(control.status().phase, "working");
         drop(guard);
         assert_eq!(control.status().phase, "waiting");
