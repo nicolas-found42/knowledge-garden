@@ -14,7 +14,7 @@ SOURCE_REVISION=371b5a7561823ab2bb32142d2751e35e7534727b
 BUILD_SIGNATURE="$SOURCE_REVISION|arm64|static|metal|embedded-metal|release"
 
 git -C "$REPO_DIR" submodule update --init --recursive src-tauri/vendor/whisper.cpp
-mkdir -p "$ASSET_DIR"
+mkdir -p "$ASSET_DIR" "$TAURI_DIR/target"
 if ! git -C "$SOURCE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || [ "$(git -C "$SOURCE_DIR" rev-parse HEAD)" != "$SOURCE_REVISION" ]; then
   echo "The whisper.cpp source submodule is missing or not pinned at $SOURCE_REVISION." >&2
   echo "Initialize submodules before building the macOS app." >&2
@@ -22,11 +22,11 @@ if ! git -C "$SOURCE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || [ "
 fi
 
 MODEL_PATH="$ASSET_DIR/$MODEL_NAME"
-if [ ! -f "$MODEL_PATH" ] || [ "$(shasum -a 256 "$MODEL_PATH" | awk '{print $1}')" != "$MODEL_SHA256" ]; then
+if [ ! -f "$MODEL_PATH" ] || [ "$(/usr/bin/openssl dgst -sha256 -r "$MODEL_PATH" | awk '{print $1}')" != "$MODEL_SHA256" ]; then
   temporary="$MODEL_PATH.download"
   rm -f "$temporary"
   curl --fail --location --retry 3 "$MODEL_URL" --output "$temporary"
-  actual=$(shasum -a 256 "$temporary" | awk '{print $1}')
+  actual=$(/usr/bin/openssl dgst -sha256 -r "$temporary" | awk '{print $1}')
   if [ "$actual" != "$MODEL_SHA256" ]; then
     rm -f "$temporary"
     echo "The downloaded Whisper model failed SHA-256 verification: $actual" >&2
@@ -60,7 +60,9 @@ if otool -L "$ASSET_DIR/whisper-cli" | awk 'NR > 1 { print $1 }' | grep -Ev '^(/
   exit 1
 fi
 
-manifest_temporary=$(mktemp "$ASSET_DIR/manifest.XXXXXX")
+# Cargo watches the audio resource directory. A temporary file there changes
+# its mtime even when the verified manifest is identical on every build.
+manifest_temporary=$(mktemp "$TAURI_DIR/target/audio-manifest.XXXXXX")
 trap 'rm -f "$manifest_temporary"' EXIT HUP INT TERM
 cat > "$manifest_temporary" <<EOF
 Whisper ASR bundle

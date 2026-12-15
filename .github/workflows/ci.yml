@@ -54,15 +54,21 @@ jobs:
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
   native:
-    name: macOS ARM native
+    name: macOS ARM native (${{ matrix.lane }})
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [package, collections, documents, media, core]
     runs-on: macos-26
     timeout-minutes: 60
     env:
       # Keep native compilation within the standard hosted runner's memory.
-      CARGO_BUILD_JOBS: "2"
+      CARGO_BUILD_JOBS: "3"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      RUST_TEST_THREADS: "1"
+      RUST_TEST_THREADS: "4"
+      OPENROUTER_API_KEY: local-test-placeholder
+      ORT_DISABLE_TELEMETRY: "1"
       MACOSX_DEPLOYMENT_TARGET: "26.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -77,11 +83,13 @@ jobs:
           system_profiler SPDisplaysDataType
           xcrun swiftc --version
           cmake --version
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - if: matrix.lane == 'package'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
           cache: npm
       - name: Install frontend dependencies
+        if: matrix.lane == 'package'
         run: npm ci
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
@@ -96,43 +104,69 @@ jobs:
             src-tauri/target/debug/build
             src-tauri/target/debug/deps
             src-tauri/target/whisper-static-metal
-          key: native-macos26-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock', 'src-tauri/scripts/provision-audio-assets.sh') }}
+          key: native-macos26-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'src-tauri/Cargo.lock', 'src-tauri/Cargo.toml') }}
           restore-keys: |
             native-macos26-${{ runner.os }}-${{ runner.arch }}-
-      - name: Cache pinned Whisper model
-        id: whisper-cache
+      - name: Restore verified models and compiled helpers
+        id: assets
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            src-tauri/resources/audio
+            src-tauri/resources/meaning
+            src-tauri/container-helper/target/debug
+          key: assets-macos26-${{ runner.arch }}-${{ hashFiles('scripts/provision-meaning-assets.sh', 'src-tauri/scripts/provision-audio-assets.sh', 'src-tauri/container-helper/Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Restore pinned Whisper weights on an asset cache miss
+        if: steps.assets.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: src-tauri/resources/audio/ggml-large-v3-turbo.bin
           key: whisper-model-${{ hashFiles('src-tauri/scripts/provision-audio-assets.sh') }}
+          restore-keys: whisper-model-
       - name: Provision and verify model assets
-        run: npm run provision:assets
-      - name: Save verified Whisper model
-        if: ${{ steps.whisper-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: src-tauri/resources/audio/ggml-large-v3-turbo.bin
-          key: ${{ steps.whisper-cache.outputs.cache-primary-key }}
+        id: provision
+        run: |
+          ./scripts/provision-meaning-assets.sh &
+          meaning=$!
+          ./src-tauri/scripts/provision-audio-assets.sh
+          wait "$meaning"
       - name: Lint Rust
+        if: matrix.lane == 'package'
         id: rust-lint
         run: npm run check:rust
       - name: Test Rust and native integrations
-        # Run the slow AAC case first so a hosted inference deadline failure
-        # surfaces promptly. The remaining invocation excludes only that case.
+        if: matrix.lane != 'package'
+        env:
+          LANE: ${{ matrix.lane }}
         run: |
-          npm run test:rust:startup
-          cargo test --locked --manifest-path src-tauri/Cargo.toml --test audio_workflow pinned_local_whisper_accepts_aac_m4a_through_application_import -- --exact
-          npm run test:rust -- -- --skip pinned_local_whisper_accepts_aac_m4a_through_application_import
+          # Only format a freshly allocated RAM device on this disposable runner.
+          # Keep APFS behavior and all durability calls for test collections.
+          device=$(hdiutil attach -nomount ram://2097152 | awk 'NR == 1 {print $1}')
+          [[ "$device" =~ ^/dev/disk[0-9]+$ ]]
+          trap 'hdiutil detach "$device"' EXIT
+          diskutil eraseDisk APFS KGTests GPT "$device"
+          mkdir /Volumes/KGTests/tmp
+          KG_TEST_TMPDIR=/Volumes/KGTests/tmp python3 scripts/ci-native-tests.py "$LANE"
       - name: Test frontend against native application driver
+        if: matrix.lane == 'package'
         run: npm run test:ui:integration
       - name: Build app bundle
-        # Debug still exercises Tauri bundling and resource inclusion, and reuses
-        # the tested Cargo profile on the standard runner. No release signing.
+        if: matrix.lane == 'package'
         run: npm run tauri -- build --debug --ci --no-sign --bundles app -- --locked
       - name: Verify packaged assets and Apple Silicon runtime dependencies
+        if: matrix.lane == 'package'
         run: python3 scripts/verify-macos-bundle.py "src-tauri/target/debug/bundle/macos/Knowledge Garden.app"
+      - name: Save verified assets and helper dependencies
+        if: ${{ !cancelled() && matrix.lane == 'package' && steps.assets.outputs.cache-hit != 'true' && steps.provision.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            src-tauri/resources/audio
+            src-tauri/resources/meaning
+            src-tauri/container-helper/target/debug
+          key: ${{ steps.assets.outputs.cache-primary-key }}
       - name: Save native cache even after a test failure
-        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' && steps.rust-lint.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' && matrix.lane == 'package' && steps.rust-lint.outcome == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

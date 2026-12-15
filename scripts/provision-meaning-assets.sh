@@ -15,7 +15,7 @@ ORT_ARCHIVE_SHA256=6ebb5062a934537c352937821f9fe9718e7de1a2db1122a93dd363ffd53a7
 
 verify() {
   local file="$1" expected="$2" actual
-  actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  actual="$(/usr/bin/openssl dgst -sha256 -r "$file" | awk '{print $1}')"
   if [[ "$actual" != "$expected" ]]; then
     echo "SHA-256 mismatch for $file: expected $expected, got $actual" >&2
     return 1
@@ -25,7 +25,10 @@ verify() {
 fetch_model_file() {
   local path="$1" sha="$2" output="$3"
   local local_root="${KG_BGE_BASE_MODEL_DIR:-/Users/Nicolas/Documents/agent-runs/knowledge-garden-spec1-20261003/bge-base-model}"
-  if [[ -f "$local_root/$path" ]] && verify "$local_root/$path" "$sha" 2>/dev/null; then
+  local existing="$DEST/${output##*/}"
+  if [[ -f "$existing" ]] && verify "$existing" "$sha" 2>/dev/null; then
+    cp "$existing" "$output"
+  elif [[ -f "$local_root/$path" ]] && verify "$local_root/$path" "$sha" 2>/dev/null; then
     cp "$local_root/$path" "$output"
   else
     curl --fail --location --retry 2 \
