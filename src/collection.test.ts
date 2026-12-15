@@ -209,3 +209,105 @@ it("keeps a group collapsed when its earlier member continuation finishes", asyn
   ).toBe("false");
   expect(screen.queryByRole("button", { name: "Report 50" })).toBeNull();
 });
+
+it("keeps keyboard navigation in the structured canvas when paging and closing a source neighborhood", async () => {
+  const root = document.createElement("main");
+  document.body.append(root);
+  const state = newCollectionView();
+  state.presentation = "canvas";
+  const user = userEvent.setup();
+  const read = vi.fn();
+  const { ready } = renderCollection(
+    root,
+    {
+      collectionGroups: vi.fn().mockResolvedValue(listing),
+      collectionMembers: vi
+        .fn()
+        .mockImplementation(async ({ group_id, offset }) => ({
+          items:
+            group_id === "source:source-50"
+              ? [{ ...item(90), page_type: "knowledge" }]
+              : [item(offset)],
+          next_offset: group_id === "tag:river" && !offset ? 50 : null,
+          revision: "r1",
+          changed: false,
+        })),
+    },
+    state,
+    read,
+    vi.fn(),
+  );
+  await ready;
+  const button = (name: string) => screen.getByRole("button", { name });
+  button("River · 55 items").focus();
+  await user.keyboard("{Enter}");
+  await user.tab();
+  expect(document.activeElement).toBe(button("Report 0"));
+  await user.tab();
+  await user.tab();
+  expect(document.activeElement).toBe(button("More members of River"));
+  await user.keyboard("{Enter}");
+  expect(document.activeElement).toBe(button("Report 50"));
+  await user.tab();
+  expect(document.activeElement).toBe(
+    button("Expand source neighborhood for Report 50"),
+  );
+  await user.keyboard("{Enter}");
+  const close = button("Collapse expanded scope for Report 50");
+  expect(document.activeElement).toBe(close);
+  await user.tab();
+  expect(document.activeElement).toBe(button("Report 90"));
+  await user.keyboard("{Enter}");
+  expect(read).toHaveBeenCalledWith(
+    expect.objectContaining({ page_id: "page-90" }),
+  );
+  await user.tab({ shift: true });
+  await user.keyboard("{Enter}");
+  expect(document.activeElement).toBe(
+    button("Expand source neighborhood for Report 50"),
+  );
+  expect(document.activeElement?.getAttribute("aria-expanded")).toBe("false");
+});
+
+it("does not steal focus or reset the filter selection when a neighborhood arrives late", async () => {
+  const root = document.createElement("main");
+  document.body.append(root);
+  let resolve!: (result: unknown) => void;
+  const pending = new Promise((finish) => {
+    resolve = finish;
+  });
+  const { ready } = renderCollection(
+    root,
+    {
+      collectionGroups: vi.fn().mockResolvedValue(listing),
+      collectionMembers: vi
+        .fn()
+        .mockResolvedValueOnce({
+          items: [item(0)],
+          next_offset: null,
+          revision: "r1",
+          changed: false,
+        })
+        .mockReturnValueOnce(pending),
+    },
+    newCollectionView(),
+    vi.fn(),
+    vi.fn(),
+  );
+  await ready;
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "River · 55 items" }));
+  await user.click(
+    screen.getByRole("button", {
+      name: "Expand source neighborhood for Report 0",
+    }),
+  );
+  const filter = screen.getByRole("searchbox") as HTMLInputElement;
+  await user.type(filter, "riverbank");
+  filter.setSelectionRange(5, 9);
+  resolve({ items: [], next_offset: null, revision: "r1", changed: false });
+  await screen.findByRole("region", { name: "Expanded scope: Report 0" });
+  const restored = screen.getByRole("searchbox") as HTMLInputElement;
+  expect(document.activeElement).toBe(restored);
+  expect([restored.selectionStart, restored.selectionEnd]).toEqual([5, 9]);
+});
