@@ -8,7 +8,26 @@ const SOURCE_VERSION_BATCH: usize = 128;
 pub(super) struct SourceVersionStage {
     pub generation: String,
     pub digest: String,
-    paths: Vec<PathBuf>,
+}
+
+// SQLite's empty filename creates a private temporary database. Keep the
+// ordered scan separate from the index so commits and validation can proceed
+// while a directory cursor is open. A crash discards this inventory only.
+struct SourcePaths {
+    db: Connection,
+    len: usize,
+}
+
+impl SourcePaths {
+    fn ordered(&self) -> Result<rusqlite::Statement<'_>> {
+        Ok(self
+            .db
+            .prepare("SELECT path FROM paths ORDER BY path LIMIT -1 OFFSET ?1")?)
+    }
+
+    fn path(row: &rusqlite::Row<'_>) -> rusqlite::Result<PathBuf> {
+        row.get::<_, String>(0).map(PathBuf::from)
+    }
 }
 
 struct StoredProgress {
@@ -60,16 +79,29 @@ pub(super) fn observed_source_digest(index: &Connection) -> Result<String> {
 }
 
 impl Application {
-    fn source_stage_paths(&self) -> Result<Vec<PathBuf>> {
-        let mut paths = Vec::new();
-        for entry in fs::read_dir(self.root.join("sources"))? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                paths.push(entry.path());
+    fn source_stage_paths(&self) -> Result<Option<SourcePaths>> {
+        let mut db = Connection::open("")?;
+        db.execute_batch(
+            "PRAGMA cache_size=-1024; CREATE TABLE paths(path TEXT PRIMARY KEY) WITHOUT ROWID;",
+        )?;
+        let transaction = db.transaction()?;
+        let mut len = 0;
+        {
+            let mut insert = transaction.prepare("INSERT INTO paths VALUES (?1)")?;
+            for entry in fs::read_dir(self.root.join("sources"))? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    let path = entry.path();
+                    let Some(path) = path.to_str() else {
+                        return Ok(None);
+                    };
+                    insert.execute([path])?;
+                    len += 1;
+                }
             }
         }
-        paths.sort();
-        Ok(paths)
+        transaction.commit()?;
+        Ok(Some(SourcePaths { db, len }))
     }
 
     fn readable_source_path(&self, path: &Path) -> Option<SourcePage> {
@@ -80,14 +112,14 @@ impl Application {
         self.open_source(&page.info.source_id).ok()
     }
 
-    fn source_stage_digest(&self, paths: &[PathBuf]) -> Result<Option<String>> {
+    fn source_stage_digest(&self, paths: &SourcePaths) -> Result<Option<String>> {
         let mut digest = Sha256::new();
         digest.update(SOURCE_VERSION_STAGE_VERSION);
-        for path in paths {
-            let Some(path_text) = path.to_str() else {
-                return Ok(None);
-            };
-            let page = self.readable_source_path(path);
+        let mut scan = paths.ordered()?;
+        for path in scan.query_map([0], |row| row.get::<_, String>(0))? {
+            let path = path?;
+            let path_text = path.as_str();
+            let page = self.readable_source_path(Path::new(path_text));
             add_observation(
                 &mut digest,
                 &source_observation(path_text, page.as_ref().map(|page| &page.info))?,
@@ -99,20 +131,20 @@ impl Application {
     fn source_prefix_matches(
         &self,
         generation: &str,
-        paths: &[PathBuf],
+        paths: &SourcePaths,
         source_cursor: usize,
         version_cursor: Option<&str>,
     ) -> Result<bool> {
-        if source_cursor > paths.len() || (source_cursor == paths.len() && version_cursor.is_some())
-        {
+        if source_cursor > paths.len || (source_cursor == paths.len && version_cursor.is_some()) {
             return Ok(false);
         }
         let mut expected_summaries = 0_i64;
-        for (index, path) in paths.iter().enumerate() {
+        let mut scan = paths.ordered()?;
+        for (index, path) in scan.query_map([0], SourcePaths::path)?.enumerate() {
             if index > source_cursor {
                 break;
             }
-            let Some(page) = self.readable_source_path(path) else {
+            let Some(page) = self.readable_source_path(&path?) else {
                 if index == source_cursor && version_cursor.is_some() {
                     return Ok(false);
                 }
@@ -141,11 +173,12 @@ impl Application {
         }
         let mut statement = self.index.prepare("SELECT source_id,version_id,format FROM rebuild_source_versions_stage WHERE generation=?1 ORDER BY source_id,version_id")?;
         let mut rows = statement.query([generation])?;
-        for (index, path) in paths.iter().enumerate() {
+        let mut scan = paths.ordered()?;
+        for (index, path) in scan.query_map([0], SourcePaths::path)?.enumerate() {
             if index > source_cursor || (index == source_cursor && version_cursor.is_none()) {
                 break;
             }
-            let Some(page) = self.readable_source_path(path) else {
+            let Some(page) = self.readable_source_path(&path?) else {
                 if index == source_cursor && version_cursor.is_some() {
                     return Ok(false);
                 }
@@ -185,7 +218,9 @@ impl Application {
     }
 
     pub(super) fn prepare_source_version_stage(&mut self) -> Result<Option<SourceVersionStage>> {
-        let paths = self.source_stage_paths()?;
+        let Some(paths) = self.source_stage_paths()? else {
+            return Ok(None);
+        };
         let Some(digest) = self.source_stage_digest(&paths)? else {
             return Ok(None);
         };
@@ -237,6 +272,12 @@ impl Application {
             self.index.execute("INSERT INTO rebuild_source_versions_progress(singleton,digest,generation,source_cursor,version_cursor,complete) VALUES(1,?1,?2,0,NULL,0) ON CONFLICT(singleton) DO UPDATE SET digest=excluded.digest,generation=excluded.generation,source_cursor=0,version_cursor=NULL,complete=0", params![digest,generation])?;
             (generation, 0, None)
         };
+        let mut scan = paths.ordered()?;
+        let mut remaining = scan.query_map(
+            [i64::try_from(source_cursor)
+                .map_err(|_| GardenError::Invalid("Too many source directories.".into()))?],
+            SourcePaths::path,
+        )?;
         let mut finished = false;
         let mut current_source: Option<CurrentSource> = None;
         while !finished {
@@ -267,15 +308,15 @@ impl Application {
                 if pruned != 0 {
                     continue;
                 }
-                let Some(path) = paths.get(source_cursor) else {
-                    finished = true;
-                    break;
-                };
                 if current_source
                     .as_ref()
                     .is_none_or(|source| source.cursor != source_cursor)
                 {
-                    let page = self.readable_source_path(path);
+                    let Some(path) = remaining.next().transpose()? else {
+                        finished = true;
+                        break;
+                    };
+                    let page = self.readable_source_path(&path);
                     let source_id = page.as_ref().map(|page| page.info.source_id.clone());
                     let summary = page
                         .as_ref()
@@ -343,27 +384,25 @@ impl Application {
                 ));
             }
         }
-        let current_paths = self.source_stage_paths()?;
+        let current_paths = self
+            .source_stage_paths()?
+            .ok_or_else(|| GardenError::Invalid("Source paths changed during staging.".into()))?;
         if self.source_stage_digest(&current_paths)?.as_deref() != Some(digest.as_str())
-            || !self.source_prefix_matches(&generation, &paths, paths.len(), None)?
+            || !self.source_prefix_matches(&generation, &paths, paths.len, None)?
         {
             return Err(GardenError::Invalid(
                 "Source versions changed during staging; retry reconciliation.".into(),
             ));
         }
         self.index.execute("UPDATE rebuild_source_versions_progress SET complete=1 WHERE singleton=1 AND generation=?1 AND digest=?2", params![generation,digest])?;
-        Ok(Some(SourceVersionStage {
-            generation,
-            digest,
-            paths,
-        }))
+        Ok(Some(SourceVersionStage { generation, digest }))
     }
 
     pub(super) fn source_stage_inputs_match(&self, stage: &SourceVersionStage) -> Result<bool> {
-        let paths = self.source_stage_paths()?;
-        if paths != stage.paths {
+        // The digest includes every sorted path, including unreadable sources.
+        let Some(paths) = self.source_stage_paths()? else {
             return Ok(false);
-        }
+        };
         Ok(self.source_stage_digest(&paths)?.as_deref() == Some(stage.digest.as_str()))
     }
 }

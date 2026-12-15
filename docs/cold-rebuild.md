@@ -55,8 +55,11 @@ Source-version rows are also prepared in committed batches. A matching scan can
 resume them after interruption, while changed or corrupt checkpoints restart.
 The final transaction checks the source records it reads against the staged
 rows and rechecks source input before commit. The current source's whole version map stays in
-memory across batches, and it is read again after restart. Source enumeration
-and acquisition reads are still unbounded, and the batches are driven synchronously.
+memory across batches, and it is read again after restart. Source directory paths are sorted in a private temporary SQLite database with a
+1 MiB page cache. Each validation pass reads them in order and includes unreadable
+source directories in its digest. A restart reconstructs this inventory and checks
+the staged prefix before resuming. Acquisition reads are still unbounded, and
+the batches are driven synchronously.
 Distinct relationship-support keys are also sorted through a temporary SQLite
 table instead of collecting the entire set in Rust memory. Obsolete meaning-vector
 keys are removed as they are read, without allocating a list proportional to all
