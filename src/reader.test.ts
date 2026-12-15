@@ -3002,7 +3002,7 @@ it("opens a conversation match with its neighboring messages and restores the re
   );
 });
 
-it("sends remembered-meaning searches through shared page results and restores keyword mode from its filter", async () => {
+it("keeps meaning search usable while a new source is being indexed", async () => {
   const api = testApi();
   api.searchPages = vi.fn().mockResolvedValue({
     pages: [],
@@ -3010,7 +3010,7 @@ it("sends remembered-meaning searches through shared page results and restores k
     available_tags: [],
     available_formats: [],
     available_statuses: [],
-    meaning_search_status: "missing_assets: local bundle missing",
+    meaning_search_status: "indexing",
   } satisfies PageSearchResults);
   const root = document.createElement("div");
   document.body.append(root);
@@ -3033,11 +3033,7 @@ it("sends remembered-meaning searches through shared page results and restores k
     );
   });
   expect(await screen.findByText(/No matching pages/)).toBeTruthy();
-  expect(
-    screen.getByText(
-      /Meaning search is unavailable: missing_assets: local bundle missing/,
-    ),
-  ).toBeTruthy();
+  expect(screen.getByText(/New sources are still being indexed/)).toBeTruthy();
   await user.click(
     screen.getByRole("button", { name: "Remove Meaning search filter" }),
   );

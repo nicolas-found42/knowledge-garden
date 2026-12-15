@@ -17,7 +17,7 @@ mod visual;
 pub use visual::VisualClaim;
 pub mod watched;
 use crate::extraction::{LocalExtractor, SourceExtractor};
-use crate::meaning::{MeaningFilters, MeaningSearch};
+use crate::meaning::{EmbeddingJob, MeaningFilters, MeaningSearch, PreparedEmbedding};
 use crate::media::{
     AudioInfo, AudioProcessingInfo, AudioProcessor, MediaGap, MediaInfo, NativeAudioProcessor,
     VideoFrameEvidence, MAX_AUDIO_SEGMENT_MS,
@@ -634,6 +634,7 @@ pub struct Application {
     fail_after_publication_files: Option<usize>,
     source_recovery_failpoint: Option<String>,
     meaning_search: Option<MeaningSearch>,
+    watch_embedding: WatchEmbedding,
     meaning_search_status: String,
     watch_readers: HashMap<String, fs::ReadDir>,
     watch_cursor: usize,
@@ -1196,6 +1197,7 @@ impl Application {
             fail_after_publication_files: None,
             source_recovery_failpoint: None,
             meaning_search: None,
+            watch_embedding: WatchEmbedding::Inline,
             meaning_search_status: "Startup recovery is pending.".into(),
             watch_readers: HashMap::new(),
             watch_cursor: 0,
@@ -9709,8 +9711,16 @@ impl Application {
     }
 
     fn sync_meaning(&mut self, first_new_row: Option<i64>) {
+        self.sync_prepared(first_new_row, None)
+    }
+
+    pub(crate) fn finish_watch_embedding(&mut self, prepared: PreparedEmbedding) {
+        self.sync_prepared(Some(prepared.first_row), Some(prepared));
+    }
+
+    fn sync_prepared(&mut self, first_new_row: Option<i64>, prepared: Option<PreparedEmbedding>) {
         if let Some(meaning) = self.meaning_search.as_mut() {
-            match meaning.sync_from(&self.index, first_new_row) {
+            match meaning.sync_from(&self.index, first_new_row, prepared) {
                 Ok(()) => self.meaning_search_status = "ready".into(),
                 Err(error) => self.meaning_search_status = format!("incomplete_index: {error}"),
             }
@@ -9740,7 +9750,21 @@ impl Application {
         let first_new_row = write_search_documents(&transaction, &documents)?;
         self.refresh_revisions(&transaction)?;
         transaction.commit()?;
-        self.sync_meaning(first_new_row);
+        if let (WatchEmbedding::Capture, Some(engine), Some(row), [document]) = (
+            &self.watch_embedding,
+            self.meaning_search.as_ref(),
+            first_new_row,
+            documents.as_slice(),
+        ) {
+            let body = format!(
+                "{}\n{}\n{}",
+                document.title, document.kind, document.content
+            );
+            self.watch_embedding = WatchEmbedding::Pending(engine.prepare(row, body));
+            self.meaning_search_status = "indexing".into();
+        } else {
+            self.sync_meaning(first_new_row);
+        }
         Ok(())
     }
 
@@ -11500,6 +11524,12 @@ fn escape_markdown(value: &str) -> String {
         }
     }
     escaped
+}
+
+enum WatchEmbedding {
+    Inline,
+    Capture,
+    Pending(EmbeddingJob),
 }
 
 fn valid_knowledge_id(page_id: &str) -> bool {

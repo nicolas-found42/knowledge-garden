@@ -2534,7 +2534,9 @@ export async function mountReader(
       panel.append(
         element(
           "p",
-          `Meaning search is unavailable: ${results.meaning_search_status}.`,
+          results.meaning_search_status === "indexing"
+            ? "New sources are still being indexed. You can search earlier pages by meaning."
+            : `Meaning search is unavailable: ${results.meaning_search_status}.`,
         ),
       );
     }

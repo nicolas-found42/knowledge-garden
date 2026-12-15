@@ -15,7 +15,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokenizers::Tokenizer;
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
@@ -33,9 +33,38 @@ const MINIMUM_COSINE_SIMILARITY: f32 = 0.45;
 
 static ORT_INIT: OnceLock<Result<Environment, String>> = OnceLock::new();
 
+#[derive(Clone)]
+struct Encoder {
+    session: Arc<Mutex<Session>>,
+    tokenizer: Arc<Tokenizer>,
+}
+
+/// A single newly copied document. Never holds SQLite, a collection lock
+/// or a reference to the live vector file while running the model.
+pub(crate) struct EmbeddingJob {
+    encoder: Encoder,
+    body: String,
+    first_row: i64,
+}
+
+pub(crate) struct PreparedEmbedding {
+    pub(crate) first_row: i64,
+    digest: String,
+    chunks: Result<Vec<Vec<f32>>, String>,
+}
+
+impl EmbeddingJob {
+    pub(crate) fn run(self) -> PreparedEmbedding {
+        PreparedEmbedding {
+            first_row: self.first_row,
+            digest: hex::encode(Sha256::digest(self.body.as_bytes())),
+            chunks: self.encoder.document_chunks(&self.body),
+        }
+    }
+}
+
 pub struct MeaningSearch {
-    session: Session,
-    tokenizer: Tokenizer,
+    encoder: Encoder,
     index_path: PathBuf,
     needs_rebuild: bool,
 }
@@ -140,8 +169,10 @@ impl MeaningSearch {
 
         let _ = &mut session;
         Ok(Self {
-            session,
-            tokenizer,
+            encoder: Encoder {
+                session: Arc::new(Mutex::new(session)),
+                tokenizer: Arc::new(tokenizer),
+            },
             index_path,
             needs_rebuild,
         })
@@ -158,11 +189,19 @@ impl MeaningSearch {
     }
 
     pub fn embed_query(&mut self, query: &str) -> Result<Vec<f32>, String> {
-        self.embed(&format!("{QUERY_PREFIX}{query}"))
+        self.encoder.embed(&format!("{QUERY_PREFIX}{query}"))
     }
 
     pub fn embed_document(&mut self, text: &str) -> Result<Vec<f32>, String> {
-        self.embed(text)
+        self.encoder.embed(text)
+    }
+
+    pub(crate) fn prepare(&self, first_row: i64, body: String) -> EmbeddingJob {
+        EmbeddingJob {
+            encoder: self.encoder.clone(),
+            first_row,
+            body,
+        }
     }
 
     /// Incrementally reconcile vectors against current SQLite search documents.
@@ -170,7 +209,7 @@ impl MeaningSearch {
     /// The dirty marker protects process-interruption recovery; directory-entry
     /// power-loss guarantees depend on the target filesystem and platform.
     pub fn sync(&mut self, database: &Connection) -> Result<(), String> {
-        self.sync_from(database, None)
+        self.sync_from(database, None, None)
     }
 
     /// A first import appends search documents, possibly rewriting its source
@@ -179,6 +218,7 @@ impl MeaningSearch {
         &mut self,
         database: &Connection,
         first_new_row: Option<i64>,
+        mut prepared: Option<PreparedEmbedding>,
     ) -> Result<(), String> {
         // The vector file and SQLite lookup table cannot be committed atomically
         // together. Leave a durable marker until both have been saved so startup
@@ -269,7 +309,12 @@ impl MeaningSearch {
                 .execute("DELETE FROM meaning_vectors WHERE page_id=?1", [&page_id])
                 .map_err(|error| error.to_string())?;
 
-            let chunks = self.document_chunks(&body)?;
+            // Foreground edits can remove the row or replace its bytes during
+            // inference. Only reuse vectors for exactly the current input.
+            let chunks = match prepared.take_if(|value| value.digest == digest) {
+                Some(value) => value.chunks?,
+                None => self.encoder.document_chunks(&body)?,
+            };
             for (chunk_index, vector) in chunks.iter().enumerate() {
                 let key = stable_vector_key(&page_id, chunk_index);
                 if index.size() >= index.capacity() {
@@ -420,8 +465,10 @@ impl MeaningSearch {
             .map(|(key, distance)| (key, 1.0 - distance))
             .collect())
     }
+}
 
-    fn embed(&mut self, text: &str) -> Result<Vec<f32>, String> {
+impl Encoder {
+    fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
         let encoding = self
             .tokenizer
             .encode(text, true)
@@ -435,7 +482,7 @@ impl MeaningSearch {
         self.embed_ids(&ids)
     }
 
-    fn document_chunks(&mut self, text: &str) -> Result<Vec<Vec<f32>>, String> {
+    fn document_chunks(&self, text: &str) -> Result<Vec<Vec<f32>>, String> {
         let encoding = self
             .tokenizer
             .encode(text, true)
@@ -466,14 +513,19 @@ impl MeaningSearch {
             .collect()
     }
 
-    fn embed_ids(&mut self, ids: &[i64]) -> Result<Vec<f32>, String> {
+    fn embed_ids(&self, ids: &[i64]) -> Result<Vec<f32>, String> {
         if ids.is_empty() || ids.len() > 512 {
             return Err("Meaning model input must contain 1 to 512 tokens.".into());
         }
         let length = ids.len();
         let mask = vec![1_i64; length];
         let types = vec![0_i64; length];
-        let outputs = self.session.run(ort::inputs![
+        // Release the runtime after each chunk to admit interactive queries.
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| "Meaning encoder stopped unexpectedly.".to_owned())?;
+        let outputs = session.run(ort::inputs![
             "input_ids" => Tensor::from_array(([1, length], ids.to_vec())).map_err(|error| error.to_string())?,
             "attention_mask" => Tensor::from_array(([1, length], mask)).map_err(|error| error.to_string())?,
             "token_type_ids" => Tensor::from_array(([1, length], types)).map_err(|error| error.to_string())?

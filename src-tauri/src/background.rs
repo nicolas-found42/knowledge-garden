@@ -475,10 +475,20 @@ pub fn spawn_worker(
                 let mut finished = std::collections::HashSet::new();
                 for _ in 0..8 {
                     let mut more = false;
+                    let mut embedding = None;
                     run_local(&mut |app| {
-                        (more, backlog) = app.advance_watches(1, continuing, &mut finished)?;
+                        (more, backlog, embedding) = app.worker_watch_step(continuing, &mut finished)?;
                         Ok(())
                     });
+                    if let Some(job) = embedding {
+                        let mut prepared = Some(job.run());
+                        run_local(&mut |app| {
+                            if let Some(result) = prepared.take() {
+                                app.finish_watch_embedding(result);
+                            }
+                            Ok(())
+                        });
+                    }
                     if !more {
                         break;
                     }

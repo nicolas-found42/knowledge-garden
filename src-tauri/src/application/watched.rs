@@ -193,12 +193,33 @@ impl Application {
             .map(|_| ())
     }
 
+    /// Only the worker can run inference after releasing the collection.
+    /// Foreground imports keep the synchronous public API.
+    pub(crate) fn worker_watch_step(
+        &mut self,
+        continuing: bool,
+        finished: &mut HashSet<String>,
+    ) -> Result<(bool, bool, Option<EmbeddingJob>)> {
+        self.watch_embedding = WatchEmbedding::Capture;
+        let result = self.advance_watches(1, continuing, finished);
+        let pending = std::mem::replace(&mut self.watch_embedding, WatchEmbedding::Inline);
+        let job = match pending {
+            WatchEmbedding::Pending(job) if result.is_ok() => Some(job),
+            WatchEmbedding::Pending(job) => {
+                self.finish_watch_embedding(job.run());
+                None
+            }
+            _ => None,
+        };
+        result.map(|(more, backlog)| (more, backlog, job))
+    }
+
     /// On a follow-up turn finish the current generations only. Restarting
     /// completed watches here makes overlapping scans poll each other forever.
     // Return whether this poll has more work, and whether a scan needs a
     // follow-up turn. Keep only finished IDs across lock releases, so an
     // unregister or other foreground change takes effect on the next slice.
-    pub(crate) fn advance_watches(
+    fn advance_watches(
         &mut self,
         work_budget: usize,
         continuing: bool,
@@ -1673,4 +1694,60 @@ fn digest_bundle(root: &Path) -> Result<String> {
         digest.update(contents.finalize());
     }
     Ok(hex::encode(digest.finalize()))
+}
+
+#[cfg(test)]
+#[test]
+fn late_watch_embedding_cannot_resurrect_a_removed_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let incoming = temp.path().join("input");
+    fs::create_dir(&incoming).unwrap();
+    fs::write(
+        incoming.join("paddle.txt"),
+        "Canoe paddling on a river excursion.",
+    )
+    .unwrap();
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/meaning");
+    let mut app =
+        Application::open_with_meaning_assets(temp.path().join("collection"), Some(assets))
+            .unwrap();
+    let prior = temp.path().join("tent.txt");
+    fs::write(&prior, "We pitched a tent under the stars at a campsite.").unwrap();
+    let retained = app
+        .import_source(&prior, AcquisitionMethod::Picker)
+        .unwrap()
+        .info
+        .source_id;
+    app.watch_directory(&incoming).unwrap();
+    let (_, _, job) = app.worker_watch_step(false, &mut HashSet::new()).unwrap();
+    let job = job.expect("the worker should release the collection before inference");
+    let result = app
+        .search_pages(PageSearchRequest {
+            query: "tent under the stars".into(),
+            mode: PageSearchMode::Meaning,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(result.meaning_search_status, "indexing");
+    assert_eq!(result.pages[0].source_id, retained);
+    let result = app
+        .search_pages(PageSearchRequest {
+            query: "paddling".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let removed = &result.pages[0];
+    let prepared = job.run();
+    app.remove_source(&removed.source_id).unwrap();
+    app.finish_watch_embedding(prepared);
+    let absent: bool = app
+        .index
+        .query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM meaning_vectors WHERE page_id=?1)",
+            [&removed.page_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(absent);
+    assert_eq!(app.meaning_search_status, "ready");
 }
