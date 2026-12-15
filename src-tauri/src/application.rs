@@ -8364,7 +8364,13 @@ impl Application {
     }
 
     pub fn original_path(&self, source_id: &str) -> Result<PathBuf> {
-        let page = self.open_source(source_id)?;
+        self.original_path_for_page(&self.open_source(source_id)?)
+    }
+
+    // Use the same validated page for both the original link and its digest.
+    // Reopening it here would decode the entire source header for each match.
+    fn original_path_for_page(&self, page: &SourcePage) -> Result<PathBuf> {
+        let source_id = &page.info.source_id;
         let asset = &page.info.asset;
         if !asset.starts_with("original") || Path::new(asset).components().count() != 1 {
             return Err(GardenError::Invalid(
@@ -9110,9 +9116,12 @@ impl Application {
         }
         if page.page_type == "source" {
             let source_id = &page.source_id;
-            let source = read_page(&self.page_path(source_id)?)?;
+            let source = self.open_source(source_id)?;
             let bytes = self
-                .verified_original_bytes(&self.original_path(source_id)?, &source.info.sha256)
+                .verified_original_bytes(
+                    &self.original_path_for_page(&source)?,
+                    &source.info.sha256,
+                )
                 .unwrap_or_default();
             if let Ok(text) = String::from_utf8(bytes) {
                 if let Some((start, end)) = find_text_match(&text, &terms) {
@@ -9864,9 +9873,17 @@ impl Application {
         lookup: &Connection,
         has_non_utf8_paths: bool,
     ) -> Result<Vec<SearchDocument>> {
-        let source_page = read_page(&self.page_path(&info.source_id)?)?;
+        // A damaged acquisition or unavailable original must still leave the
+        // durable page searchable. Only a validated source can supply bytes.
+        let (source_page, original) = match self.open_source(&info.source_id) {
+            Ok(page) => {
+                let original = self.original_path_for_page(&page).ok();
+                (page, original)
+            }
+            Err(_) => (read_page(&self.page_path(&info.source_id)?)?, None),
+        };
         let mut knowledge = Vec::new();
-        let status = if self.original_path(&info.source_id).is_err() {
+        let status = if original.is_none() {
             "source_unavailable".into()
         } else {
             processing_status(&source_page.info)
@@ -9927,8 +9944,7 @@ impl Application {
         let source_text = if current_version_is_unavailable {
             String::new()
         } else if source_page.info.extraction == ExtractionState::TextPreserved {
-            self.original_path(&source_page.info.source_id)
-                .ok()
+            original
                 .and_then(|path| {
                     self.verified_original_bytes(&path, &source_page.info.sha256)
                         .ok()
