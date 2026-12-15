@@ -189,21 +189,32 @@ impl Application {
     /// A stream is held only for the active directory. Restart replays that directory
     /// using durable receipts, then continues the saved frontier.
     pub fn reconcile_watched_directories(&mut self, work_budget: usize) -> Result<()> {
+        self.advance_watches(work_budget, false).map(|_| ())
+    }
+
+    /// On a follow-up turn finish the current generations only. Restarting
+    /// completed watches here makes overlapping scans poll each other forever.
+    pub(crate) fn advance_watches(&mut self, work_budget: usize, continuing: bool) -> Result<bool> {
         self.require_integrity_recovered()?;
         self.recover_pending_publications()?;
         self.recover_source_removals()?;
         self.recover_unregistering_watches()?;
         let mut watches = self.list_watched_directories()?;
+        if continuing {
+            watches.retain(|watch| watch.state == "scanning");
+        }
+        let mut unfinished = false;
         let mut remaining = work_budget.min(128);
         let count = watches.len();
         if count == 0 || remaining == 0 {
-            return Ok(());
+            return Ok(false);
         }
         watches.rotate_left(self.watch_cursor % count);
         self.watch_cursor = (self.watch_cursor + 1) % count;
         for (index, mut watch) in watches.into_iter().enumerate() {
             if remaining == 0 {
-                break;
+                unfinished |= watch.state == "scanning";
+                continue;
             }
             if watch.state == "invalid_record" {
                 continue;
@@ -239,8 +250,9 @@ impl Application {
                 self.watch_readers.remove(&watch.watch_id);
             }
             self.save_watch(&watch)?;
+            unfinished |= watch.state == "scanning";
         }
-        Ok(())
+        Ok(unfinished)
     }
 
     fn save_watch(&self, watch: &WatchedDirectory) -> Result<()> {

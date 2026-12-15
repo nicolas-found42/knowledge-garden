@@ -147,17 +147,25 @@ impl BackgroundControl {
     pub fn stopping(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).stop
     }
-    fn wait(&self, interval: Duration) -> bool {
+    // A timed continuation can skip idle work. Explicit wakeups always
+    // poll every queue, including folders that just finished a scan.
+    fn wait(&self, interval: Duration, continuing: bool) -> Option<bool> {
+        let interval = if continuing {
+            interval.min(Duration::from_millis(50))
+        } else {
+            interval
+        };
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (mut state, _) = self
             .changed
             .wait_timeout_while(state, interval, |s| !s.wake && !s.stop)
             .unwrap_or_else(|e| e.into_inner());
         if state.stop {
-            return false;
+            return None;
         }
+        let follow_up = continuing && !state.wake;
         state.wake = false;
-        true
+        Some(follow_up)
     }
     fn finished_turn(&self, issue: Option<String>, processed: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -194,7 +202,11 @@ pub fn spawn_worker(
             let mut preverified_enabled = false;
             let mut initial_verifier = None;
             let mut final_verifier = None;
-            while control.wait(interval) {
+            let mut backlog = false;
+            let mut last_poll = std::time::Instant::now();
+            while let Some(follow_up) = control.wait(interval, backlog) {
+                let continuing = follow_up && last_poll.elapsed() < interval;
+                backlog = false;
                 if control.startup_pending() && !startup_coordinated {
                     if startup_root.is_none() {
                         let root = match app.lock() {
@@ -433,7 +445,7 @@ pub fn spawn_worker(
                 let mut issue = None;
                 let mut processed = false;
                 let mut run_local =
-                    |operation: fn(&mut Application) -> crate::application::Result<()>| {
+                    |operation: &mut dyn FnMut(&mut Application) -> crate::application::Result<()>| {
                         if control.stopping() {
                             return;
                         }
@@ -455,13 +467,18 @@ pub fn spawn_worker(
                             }
                         }
                     };
-                run_local(|app| {
-                    app.reconcile_collection(256)?;
+                if !continuing {
+                    run_local(&mut |app| app.reconcile_collection(256).map(|_| ()));
+                }
+                run_local(&mut |app| {
+                    backlog = app.advance_watches(8, continuing)?;
                     Ok(())
                 });
-                run_local(|app| app.reconcile_watched_directories(8));
-                run_local(|app| app.resume_due_url_acquisitions());
-                run_local(|app| app.resume_due_audio_jobs());
+                if !continuing {
+                    run_local(&mut |app| app.resume_due_url_acquisitions());
+                    run_local(&mut |app| app.resume_due_audio_jobs());
+                    last_poll = std::time::Instant::now();
+                }
                 let visual = if control.stopping() {
                     None
                 } else {
@@ -516,6 +533,7 @@ pub fn spawn_worker(
                         }
                     }
                 };
+                let full_batch = jobs.len() == 2;
                 for job in jobs {
                     if control.stopping() {
                         break;
@@ -544,6 +562,9 @@ pub fn spawn_worker(
                         }
                     }
                 }
+                // A full successful semantic batch may have more ready work.
+                // Failures keep their own persisted retry deadlines.
+                backlog |= full_batch && issue.is_none();
                 control.finished_turn(issue, processed);
                 drop(work);
             }

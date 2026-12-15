@@ -626,3 +626,60 @@ fn hidden_process_resumes_after_suspension_and_a_fresh_login_process() {
     );
     assert!(restarted.wait().unwrap().success());
 }
+
+#[test]
+fn active_watch_drains_without_idle_polling_or_restarting_finished_folders() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = Application::open(temp.path().join("collection")).unwrap();
+    for (folder, count) in [("small", 1), ("large", 12)] {
+        let path = temp.path().join(folder);
+        fs::create_dir(&path).unwrap();
+        for n in 0..count {
+            fs::write(path.join(format!("{n}.bin")), [0xff, n, count]).unwrap();
+        }
+        app.watch_directory(&path).unwrap();
+    }
+    let app = Arc::new(Mutex::new(app));
+    let control = BackgroundControl::new(false);
+    let events = observe(&control);
+    let worker = spawn_worker(
+        Arc::clone(&app),
+        Arc::new(Offline),
+        Arc::clone(&control),
+        Duration::from_secs(3600),
+    )
+    .unwrap();
+    // An hour-long idle timeout makes a second turn impossible unless the
+    // worker actually recognizes and continues the outstanding scan.
+    for turn in 1..=15 {
+        wait_turn(&events, turn);
+        if app
+            .lock()
+            .unwrap()
+            .list_watched_directories()
+            .unwrap()
+            .iter()
+            .all(|watch| watch.state == "watching")
+        {
+            break;
+        }
+    }
+    let turns = control.status().completed_turns;
+    std::thread::sleep(Duration::from_millis(250));
+    let settled = control.status().completed_turns;
+    control.stop();
+    worker.join().unwrap();
+    assert!(turns > 1);
+    assert_eq!(turns, settled, "finished scans must return to idle");
+    let app = app.lock().unwrap();
+    assert_eq!(app.list_sources(0).unwrap().sources.len(), 13);
+    let watches = app.list_watched_directories().unwrap();
+    assert!(watches.iter().all(|watch| watch.state == "watching"));
+    assert_eq!(
+        watches
+            .iter()
+            .map(|watch| watch.processed_files)
+            .sum::<u64>(),
+        13
+    );
+}

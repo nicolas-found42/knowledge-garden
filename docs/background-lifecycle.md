@@ -17,6 +17,16 @@ error appears in the menu rather than silently overwriting it.
 The worker waits on a condition variable between bounded maintenance turns. Its
 status distinguishes active work, waiting/retry, stopping, and stopped, with the
 last observed issue. Waiting is not a claim that all sources have been processed.
+The normal desktop poll runs every five seconds. An unfinished directory
+scan or a full successful batch of two semantic jobs schedules another turn
+after 50 ms. These turns only advance watches that are still scanning. A
+regular poll or explicit wake checks idle watches too. Retry deadlines and
+the normal poll still apply during an outage.
+
+Provider access requires an environment key or a Keychain entry that can be
+read with interaction disabled. If macOS cannot confirm silent access, the
+worker reports an authentication wait without invoking a credential dialog.
+
 Remote semantic calls run outside the collection mutex. Existing local extraction
 still holds that mutex; responsiveness during large imports belongs to #33.
 
