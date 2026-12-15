@@ -470,10 +470,20 @@ pub fn spawn_worker(
                 if !continuing {
                     run_local(&mut |app| app.reconcile_collection(256).map(|_| ()));
                 }
-                run_local(&mut |app| {
-                    backlog = app.advance_watches(8, continuing)?;
-                    Ok(())
-                });
+                // One watch step can copy, extract and embed a whole source.
+                // Release the collection lock between steps for reader requests.
+                let mut finished = std::collections::HashSet::new();
+                for _ in 0..8 {
+                    let mut more = false;
+                    run_local(&mut |app| {
+                        (more, backlog) = app.advance_watches(1, continuing, &mut finished)?;
+                        Ok(())
+                    });
+                    if !more {
+                        break;
+                    }
+                    thread::yield_now();
+                }
                 if !continuing {
                     run_local(&mut |app| app.resume_due_url_acquisitions());
                     run_local(&mut |app| app.resume_due_audio_jobs());

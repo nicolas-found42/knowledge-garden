@@ -21,7 +21,11 @@ The normal desktop poll runs every five seconds. An unfinished directory
 scan or a full successful batch of two semantic jobs schedules another turn
 after 50 ms. These turns only advance watches that are still scanning. A
 regular poll or explicit wake checks idle watches too. Retry deadlines and
-the normal poll still apply during an outage.
+the normal poll still apply during an outage. The worker releases the
+collection lock between individual watch steps and checks for Quit before
+starting the next one. A turn still has an eight-step budget. Separate
+cursors rotate through active and idle folders so new folders get a turn
+even during a long import. One step can still extract a whole file.
 
 Provider access requires an environment key or a Keychain entry that can be
 read with interaction disabled. If macOS cannot confirm silent access, the

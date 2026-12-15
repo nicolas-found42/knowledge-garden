@@ -189,12 +189,21 @@ impl Application {
     /// A stream is held only for the active directory. Restart replays that directory
     /// using durable receipts, then continues the saved frontier.
     pub fn reconcile_watched_directories(&mut self, work_budget: usize) -> Result<()> {
-        self.advance_watches(work_budget, false).map(|_| ())
+        self.advance_watches(work_budget, false, &mut HashSet::new())
+            .map(|_| ())
     }
 
     /// On a follow-up turn finish the current generations only. Restarting
     /// completed watches here makes overlapping scans poll each other forever.
-    pub(crate) fn advance_watches(&mut self, work_budget: usize, continuing: bool) -> Result<bool> {
+    // Return whether this poll has more work, and whether a scan needs a
+    // follow-up turn. Keep only finished IDs across lock releases, so an
+    // unregister or other foreground change takes effect on the next slice.
+    pub(crate) fn advance_watches(
+        &mut self,
+        work_budget: usize,
+        continuing: bool,
+        finished: &mut HashSet<String>,
+    ) -> Result<(bool, bool)> {
         self.require_integrity_recovered()?;
         self.recover_pending_publications()?;
         self.recover_source_removals()?;
@@ -203,20 +212,35 @@ impl Application {
         if continuing {
             watches.retain(|watch| watch.state == "scanning");
         }
+        watches.retain(|watch| watch.state != "invalid_record");
+        // Advancing a subset must never reset the cursor for the next
+        // regular poll, or a long scan could starve a newly added folder.
+        let cursor = if continuing {
+            &mut self.continuing_watch_cursor
+        } else {
+            &mut self.watch_cursor
+        };
+        let total = watches.len();
+        if total > 0 {
+            watches.rotate_left(*cursor % total);
+            let skipped = watches
+                .iter()
+                .take_while(|watch| finished.contains(&watch.watch_id))
+                .count();
+            *cursor = (*cursor + skipped + 1) % total;
+        }
+        watches.retain(|watch| !finished.contains(&watch.watch_id));
         let mut unfinished = false;
+        let mut more = false;
         let mut remaining = work_budget.min(128);
         let count = watches.len();
         if count == 0 || remaining == 0 {
-            return Ok(false);
+            return Ok((false, false));
         }
-        watches.rotate_left(self.watch_cursor % count);
-        self.watch_cursor = (self.watch_cursor + 1) % count;
         for (index, mut watch) in watches.into_iter().enumerate() {
             if remaining == 0 {
+                more = true;
                 unfinished |= watch.state == "scanning";
-                continue;
-            }
-            if watch.state == "invalid_record" {
                 continue;
             }
             let allowance = (remaining / (count - index)).max(1);
@@ -240,7 +264,9 @@ impl Application {
                         }
                         Err(error) => return Err(error),
                     }
-                    self.save_watch(&watch)?;
+                    if remaining > 0 {
+                        self.save_watch(&watch)?;
+                    }
                 }
                 Ok::<_, GardenError>(())
             })();
@@ -250,9 +276,13 @@ impl Application {
                 self.watch_readers.remove(&watch.watch_id);
             }
             self.save_watch(&watch)?;
-            unfinished |= watch.state == "scanning";
+            if watch.state == "scanning" {
+                unfinished = true;
+            } else {
+                finished.insert(watch.watch_id);
+            }
         }
-        Ok(unfinished)
+        Ok((more || unfinished, unfinished))
     }
 
     fn save_watch(&self, watch: &WatchedDirectory) -> Result<()> {
