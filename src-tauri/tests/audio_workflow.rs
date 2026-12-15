@@ -960,13 +960,20 @@ fn replacement_recording_resets_transcript_and_transcribes_the_pending_original_
         after_transcription.info.asset
     )));
     assert!(after_transcription.body.contains("old recording words"));
-    assert!(after_transcription
+    // Resolve the literal Markdown destination as an external reader would.
+    let link = after_transcription
         .body
-        .contains("[Open this retained replacement original](../sources/"));
-    assert!(after_transcription.body.contains(&format!(
-        "/versions/{replacement_version_id}/{})",
-        replacement_version.asset
-    )));
+        .split_once("[Open this retained replacement original](")
+        .unwrap()
+        .1
+        .split_once(')')
+        .unwrap()
+        .0;
+    let index = app.page_path(&replacement.info.source_id).unwrap();
+    assert_eq!(
+        fs::read(index.parent().unwrap().join(link)).unwrap(),
+        new_bytes
+    );
     assert!(after_transcription
         .body
         .contains("Candidate transcript · not published"));
@@ -1204,7 +1211,7 @@ fn zero_recognized_replacement_stays_unpublished_with_the_prior_original_current
         .contains(&format!("[Play retained original]({})", after.info.asset)));
     assert!(after
         .body
-        .contains("[Open this retained replacement original](../sources/"));
+        .contains("[Open this retained replacement original](../../sources/"));
     assert!(after.body.contains(&format!(
         "/versions/{candidate_id}/{})",
         candidate_version.asset

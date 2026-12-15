@@ -11964,7 +11964,7 @@ fn append_pending_audio_body(info: &SourceInfo, body: &mut String) {
         .strip_prefix("source-")
         .unwrap_or(&info.source_id);
     let original_href = format!(
-        "../sources/{source_short_id}/versions/{}/{asset}",
+        "../../sources/{source_short_id}/versions/{}/{asset}",
         version.source_version_id,
         asset = version.asset
     );
