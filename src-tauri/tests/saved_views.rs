@@ -140,3 +140,105 @@ fn malformed_duplicate_and_symlinked_owner_definitions_are_preserved_without_cho
         );
     }
 }
+
+#[test]
+fn cache_loss_preserves_saved_query_support_and_local_retrieval() {
+    use knowledge_garden::{
+        application::{PageSearchMode, PageSearchRequest, PathDetailsRequest},
+        extraction::LocalExtractor,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("garden");
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/meaning");
+    let open = || {
+        Application::open_with_providers_and_meaning_assets(
+            &root,
+            Arc::new(LabeledGraph),
+            Arc::new(LocalExtractor),
+            Some(&assets),
+        )
+        .unwrap()
+    };
+    let mut app = open();
+    let input = temp.path().join("field-notes.txt");
+    fs::write(&input, TEXT).unwrap();
+    let id = app
+        .import_source(input, AcquisitionMethod::Picker)
+        .unwrap()
+        .info
+        .source_id;
+    app.resume_due_semantic_jobs().unwrap();
+    let source = app.open_source(&id).unwrap();
+    let start = source
+        .knowledge_pages
+        .iter()
+        .find(|page| page.title == "Maya")
+        .unwrap();
+    let saved = legacy_views::seed(&root, "River fieldwork", &definition(&start.page_id));
+
+    let snapshot = |app: &mut Application| {
+        let view = app.open_saved_view(&saved).unwrap();
+        let result = app
+            .query_pages(view.definition.query.clone().unwrap())
+            .unwrap();
+        assert!(result.complete);
+        assert_eq!(result.results.len(), 1);
+        // Query session tokens are disposable. Compare the actual path evidence.
+        let hit = &result.results[0];
+        assert_eq!(hit.paths.len(), 1);
+        let details = app
+            .explore_path_details(PathDetailsRequest {
+                detail_token: hit.paths[0].detail_token.clone(),
+                continuation: None,
+                work_budget: 50,
+            })
+            .unwrap();
+        assert!(details.complete);
+        assert_eq!(details.steps.len(), 2);
+        let search = app
+            .search_pages(view.definition.search.clone().unwrap())
+            .unwrap();
+        assert!(!search.pages.is_empty());
+        let meaning = app
+            .search_pages(PageSearchRequest {
+                query: "Maya observed V17 on a trip to Riverside".into(),
+                mode: PageSearchMode::Meaning,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(meaning.meaning_search_status, "ready");
+        assert!(!meaning.pages.is_empty());
+        let current = app.open_source(&id).unwrap();
+        let pages: std::collections::BTreeMap<_, _> = current
+            .knowledge_pages
+            .iter()
+            .map(|page| {
+                (
+                    page.page_id.clone(),
+                    app.open_knowledge_page(&page.page_id).unwrap().markdown,
+                )
+            })
+            .collect();
+        assert_eq!(
+            fs::read(app.original_path(&id).unwrap()).unwrap(),
+            TEXT.as_bytes()
+        );
+        json!({
+            "view": view.definition,
+            "source": current.markdown,
+            "knowledge": pages,
+            "graph": app.path_graph_revision().unwrap(),
+            "target": hit.page_id,
+            "steps": details.steps,
+            "search": search.pages,
+            "meaning": meaning.pages.iter().map(|p| &p.page_id).collect::<Vec<_>>(),
+        })
+    };
+    let before = snapshot(&mut app);
+    drop(app);
+    fs::remove_dir_all(root.join(".derived")).unwrap();
+    let after = snapshot(&mut open());
+    for (field, value) in before.as_object().unwrap() {
+        assert!(value == &after[field], "cold rebuild changed {field}");
+    }
+}
