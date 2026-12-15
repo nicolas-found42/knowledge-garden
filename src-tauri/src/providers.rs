@@ -32,17 +32,14 @@ pub trait SystemOneTransport: Send + Sync {
 }
 
 pub struct OpenRouterSystemOneTransport {
-    client: Client,
+    client: OnceLock<Client>,
     endpoint: String,
 }
 
 impl Default for OpenRouterSystemOneTransport {
     fn default() -> Self {
         Self {
-            client: Client::builder()
-                .timeout(Duration::from_secs(45))
-                .build()
-                .unwrap_or_else(|_| Client::new()),
+            client: OnceLock::new(),
             endpoint: OPENROUTER_SYSTEM_ONE.into(),
         }
     }
@@ -77,8 +74,23 @@ impl SystemOneTransport for OpenRouterSystemOneTransport {
                     .into(),
             ));
         }
+        if self.client.get().is_none() {
+            let client = Client::builder()
+                .timeout(Duration::from_secs(45))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| {
+                    ProviderError::unavailable(
+                        "The Jev connection could not be initialized.".into(),
+                        crate::semantic::ProviderAvailability::Network,
+                    )
+                })?;
+            let _ = self.client.set(client);
+        }
         let response = self
             .client
+            .get()
+            .expect("Jev client was initialized")
             .post(&self.endpoint)
             .bearer_auth(api_key)
             .header("Accept", "application/json")
@@ -109,7 +121,17 @@ impl SystemOneTransport for OpenRouterSystemOneTransport {
         if !status.is_success() {
             return Err(provider_http_error(status.as_u16(), retry_after_ms));
         }
-        let body = response.json::<Value>().map_err(|_| {
+        // A connection may disappear after the headers or midway through the
+        // response. Only complete, malformed JSON spends the response budget.
+        let bytes = response.bytes().map_err(|_| {
+            let mut error = ProviderError::unavailable(
+                "The Jev connection was interrupted while receiving the result. Pending work will retry automatically.".into(),
+                crate::semantic::ProviderAvailability::Network,
+            );
+            error.retry_after_ms = retry_after_ms;
+            error
+        })?;
+        let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
             ProviderError::recoverable(
                 "Jev returned a malformed response; semantic work will retry automatically.".into(),
             )
@@ -144,6 +166,7 @@ fn retry_after_millis(value: &str) -> Option<u64> {
 fn provider_http_error(code: u16, retry_after_ms: Option<u64>) -> ProviderError {
     use crate::semantic::ProviderAvailability;
     let cause = match code {
+        300..=399 => Some(ProviderAvailability::CapabilityUnavailable),
         401 => Some(ProviderAvailability::Authentication),
         402 | 429 => Some(ProviderAvailability::Quota),
         403 => Some(ProviderAvailability::CapabilityUnavailable),
