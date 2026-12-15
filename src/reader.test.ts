@@ -2790,7 +2790,7 @@ it("retrieves only the supplied URL, displays its origin, and keeps a failed add
   ).toBeTruthy();
 });
 
-it("searches durable page results with combined filters and restores the exact result view after opening one", async () => {
+it("restores Back to filtered results after reopening the reader on a source", async () => {
   const api = testApi();
   const results: PageSearchResults = {
     pages: [
@@ -2892,6 +2892,11 @@ it("searches durable page results with combined filters and restores the exact r
     ),
   ).toBeTruthy();
   expect(screen.getByRole("link", { name: "Open original" })).toBeTruthy();
+  dispose();
+  dispose = await mountReader(root, api);
+  expect(
+    await screen.findByRole("article", { name: "Riverside notes" }),
+  ).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Back" }));
   expect(
     await screen.findByRole("heading", { name: "Search your garden" }),
@@ -5202,4 +5207,46 @@ it("keeps an unfinished search and keyboard focus during a watched import", asyn
     screen.getByRole("searchbox", { name: "Words or title" }),
   ).toHaveProperty("value", "Unsubmitted Riverside");
   expect(document.activeElement).toBe(input);
+});
+
+it("returns to a fresh filtered search if the last page disappeared while closed", async () => {
+  const api = testApi();
+  api.openSource = vi.fn().mockRejectedValue(new Error("Source was removed."));
+  const request = {
+    query: "Riverside",
+    tags: ["fieldwork"],
+    mode: "keyword",
+    offset: 0,
+  };
+  localStorage.setItem(
+    "knowledge-garden:last-navigation",
+    JSON.stringify({
+      kind: "source",
+      sourceId: "source-removed",
+      scrollTop: 100,
+      windowScroll: 0,
+      returnTo: {
+        kind: "search",
+        request,
+        selectedPageId: "page-removed",
+        scrollTop: 82,
+        windowScroll: 0,
+      },
+    }),
+  );
+  const root = document.createElement("div");
+  document.body.append(root);
+  dispose = await mountReader(root, api);
+  expect(
+    screen.getByRole("searchbox", { name: "Words or title" }),
+  ).toHaveProperty("value", "Riverside");
+  expect(screen.getByRole("main").scrollTop).toBe(82);
+  expect(
+    screen.getByText(/The last page could not be opened.*Source was removed/),
+  ).toBeTruthy();
+  const stored = JSON.parse(
+    localStorage.getItem("knowledge-garden:last-navigation")!,
+  );
+  expect(stored.kind).toBe("search");
+  expect(stored.request).toMatchObject(request);
 });

@@ -1197,17 +1197,54 @@ export async function mountReader(
   function persistNavigation(state: NavigationState | null) {
     if (disposed) return;
     try {
-      if (state) localStorage.setItem(LAST_NAVIGATION, JSON.stringify(state));
-      else localStorage.removeItem(LAST_NAVIGATION);
+      if (!state) {
+        localStorage.removeItem(LAST_NAVIGATION);
+        return;
+      }
+      // Remember one nearby scope, never a chain of visited pages or a
+      // snapshot of their evidence. Re-run its request on return.
+      const returnTo =
+        state.kind === "source" || state.kind === "knowledge"
+          ? lastReturnScope()
+          : undefined;
+      localStorage.setItem(
+        LAST_NAVIGATION,
+        JSON.stringify({ ...state, returnTo }),
+      );
     } catch {
       /* Reading works without browser storage. */
+    }
+  }
+
+  function isReturnScope(state: NavigationState) {
+    return (
+      state.kind === "search" ||
+      state.kind === "timeline" ||
+      state.kind === "collection" ||
+      state.kind === "trail"
+    );
+  }
+
+  function lastReturnScope() {
+    for (let i = navigationHistory.length - 1; i >= 0; --i) {
+      if (isReturnScope(navigationHistory[i])) return navigationHistory[i];
     }
   }
 
   function readNavigation(): NavigationState | null {
     try {
       const stored = localStorage.getItem(LAST_NAVIGATION);
-      return stored ? (JSON.parse(stored) as NavigationState) : null;
+      if (!stored) return null;
+      const { returnTo, ...state } = JSON.parse(stored) as NavigationState & {
+        returnTo?: NavigationState;
+      };
+      if (
+        (state.kind === "source" || state.kind === "knowledge") &&
+        returnTo &&
+        isReturnScope(returnTo)
+      )
+        navigationHistory.push(returnTo);
+      return state;
     } catch {
       return null;
     }
@@ -3348,10 +3385,28 @@ export async function mountReader(
   });
   const restored = readNavigation();
   if (restored) {
+    const generation = searchGeneration;
     try {
       await restoreNavigation(restored);
+      syncBackButton();
     } catch (error) {
-      report(error);
+      const pageFailed =
+        restored.kind === "source" || restored.kind === "knowledge";
+      if (pageFailed && generation === searchGeneration && !disposed) {
+        const previous = navigationHistory.pop();
+        persistNavigation(null);
+        if (previous) {
+          try {
+            await restoreNavigation(previous);
+            message(
+              "The last page could not be opened. Your previous view has been restored. " +
+                String(error),
+            );
+          } catch (fallbackError) {
+            report(fallbackError);
+          }
+        } else report(error);
+      } else if (!pageFailed) report(error);
     }
   }
   if (
