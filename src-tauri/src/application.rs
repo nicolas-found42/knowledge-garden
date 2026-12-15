@@ -8821,18 +8821,10 @@ impl Application {
                 processing_status,
                 match_location,
             ) = row?;
-            let tags = self.page_tags(&page_id)?;
             let match_location = match_location
                 .map(|value| serde_json::from_str(&value))
                 .transpose()
-                .map_err(|error| GardenError::Invalid(error.to_string()))?
-                .or(self.find_match_location(
-                    &page_type,
-                    &page_id,
-                    &source_id,
-                    query,
-                    &normalized_tags,
-                )?);
+                .map_err(|error| GardenError::Invalid(error.to_string()))?;
             let meaning_score = meaning_scores.get(&page_id).copied();
             pages.push(PageResult {
                 page_id,
@@ -8841,7 +8833,7 @@ impl Application {
                 title: title.clone(),
                 kind,
                 excerpt: excerpt.trim().to_owned(),
-                tags,
+                tags: Vec::new(),
                 format,
                 event_date: event_date.clone(),
                 extraction: parse_extraction(&extraction)?,
@@ -8884,6 +8876,42 @@ impl Application {
         } else {
             None
         };
+        // Resolve only the visible page after ranking and pagination. One pass
+        // detects moved and duplicate identities for every missing locator.
+        let mut locations = HashMap::new();
+        if !query.is_empty() || !normalized_tags.is_empty() {
+            let wanted: HashSet<_> = pages
+                .iter()
+                .filter(|page| page.page_type != "source" && page.match_location.is_none())
+                .map(|page| page.page_id.as_str())
+                .collect();
+            if !wanted.is_empty() {
+                if let Ok(candidates) = self.all_knowledge_candidates() {
+                    for path in candidates {
+                        let Ok(header) = read_knowledge_header(&path) else {
+                            continue;
+                        };
+                        if wanted.contains(header.page_id.as_str()) {
+                            locations
+                                .entry(header.page_id)
+                                .and_modify(|existing| *existing = None)
+                                .or_insert(Some(path));
+                        }
+                    }
+                }
+            }
+        }
+        for page in &mut pages {
+            page.tags = self.page_tags(&page.page_id)?;
+            if page.match_location.is_none() {
+                page.match_location = self.find_match_location(
+                    page,
+                    locations.get(&page.page_id).and_then(Option::as_deref),
+                    query,
+                    &normalized_tags,
+                )?;
+            }
+        }
         let available_tags = {
             let mut statement = self
                 .index
@@ -8922,9 +8950,8 @@ impl Application {
 
     fn find_match_location(
         &self,
-        page_type: &str,
-        page_id: &str,
-        source_id: &str,
+        page: &PageResult,
+        knowledge_path: Option<&Path>,
         query: &str,
         tags: &[String],
     ) -> Result<Option<SearchMatchLocation>> {
@@ -8940,7 +8967,8 @@ impl Application {
         if terms.is_empty() {
             return Ok(None);
         }
-        if page_type == "source" {
+        if page.page_type == "source" {
+            let source_id = &page.source_id;
             let source = read_page(&self.page_path(source_id)?)?;
             let bytes = self
                 .verified_original_bytes(&self.original_path(source_id)?, &source.info.sha256)
@@ -8971,17 +8999,16 @@ impl Application {
             }
             return Ok(None);
         }
-        let path = match self.knowledge_path(page_id) {
-            Ok(path) => path,
-            Err(_) => return Ok(None),
+        let Some(path) = knowledge_path else {
+            return Ok(None);
         };
-        let markdown = match read_bounded_text(&path, MAX_PAGE_BYTES) {
+        let markdown = match read_bounded_text(path, MAX_PAGE_BYTES) {
             Ok(markdown) => markdown,
             Err(_) => return Ok(None),
         };
         let header = match parse_knowledge_header(&markdown) {
-            Ok(header) => header,
-            Err(_) => return Ok(None),
+            Ok(header) if header.page_id == page.page_id => header,
+            _ => return Ok(None),
         };
         for fact in &header.facts {
             if contains_all_terms(
