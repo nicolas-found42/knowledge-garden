@@ -2,9 +2,10 @@
 
 `src-tauri/examples/bulk_import_workload.rs` is the repeatable workload for the
 progressive-import behavior in [#33](https://github.com/nicolas-found42/knowledge-garden/issues/33).
-It drives only the public `Application` boundary: it creates a mixed-size corpus, watches
-the directory, and then alternates one bounded worker turn with the reader operations a
-person performs during a large import.
+The example builds a mixed-size corpus and watches its directory. By default it
+alternates bounded worker turns and reader operations. Append `--background`
+after the source count to run the production worker with a concurrent reader.
+Both modes use public application operations.
 
 Each maintenance queue examines at most 32 directory entries per call. Audio,
 visual interpretation and semantic processing keep independent directory cursors.
@@ -52,6 +53,13 @@ Use a disposable collection and corpus. The semantic provider is a recorded
 deterministic stub, so the numbers describe the application's own bounded work and not
 provider latency; a live provider result belongs to
 [#34](https://github.com/nicolas-found42/knowledge-garden/issues/34).
+
+In background mode the reader waits 100 ms between probes, searches by keyword,
+opens a source and expands a group. Navigation includes the wait for the
+collection lock. Search and open timings exclude that wait. The JSON reports
+`reader_lock_wait_p95_us` and how many reads started during a worker turn.
+Per-stage and turn timings are null because the worker owns those operations.
+The revision, restart and rebuild checks run after the worker joins.
 
 The third argument is the number of distinct synthetic reports. Each has one
 event and twelve measured facts with separate supporting lines. A 250000 run
@@ -118,6 +126,29 @@ The incremental run spent 11.85 s on watch work and 13.85 s on semantics.
 A separate run with meaning disabled spent 2.18 s and 12.20 s respectively.
 These are single observations on a shared host. Do not extrapolate to
 the target collection or infer an improvement in updates or rebuilds.
+
+### Concurrent reader
+
+The [background measurements](bulk-import-concurrent.json) include the wait
+for the same application mutex used by the worker. All runs used the same
+40 reports, local meaning model and deterministic provider. Each published
+480 supported facts and passed the revision, restart and recovery checks.
+
+| Run | Reader samples | Import, s | Lock wait p95, ms | Search and open incl. wait p95, ms |
+| --- | ---: | ---: | ---: | ---: |
+| One watch step per lock, inference inside | 79 | 36.96 | 1991 | 2012 |
+| Inference outside, concurrent UI tests | 147 | 43.28 | 384 | 611 |
+| Inference outside, repeat | 168 | 33.21 | 188 | 244 |
+
+The new worker computes vectors for a fresh text source outside the lock,
+then checks the input digest against current search documents before using
+the vectors. A removed document cannot return through a late result.
+The reader can search earlier indexed pages during this work. The later
+build also resolves verified page locations directly for canonical reads.
+Its interleaved run took 27.74 s with a 39 ms navigation p95. The shared
+host, different sample counts and concurrent changes limit causal conclusions.
+The reader still waits during file extraction, vector writes, revisions and
+full reconciliations.
 
 No accepted result exists yet. Two 60-file runs on a loaded 48 GiB Apple Silicon host
 gave 5.69 and 2.85 sources per second, a 2x spread larger than any effect the workload
