@@ -120,6 +120,14 @@ fn offline_meaning_search_returns_labeled_pages_after_restart_and_rebuild() {
         let started = Instant::now();
         let results = app.search_pages(meaning_request(query)).unwrap();
         let elapsed_ms = started.elapsed().as_millis();
+        println!(
+            "KG_RETRIEVAL {}",
+            serde_json::json!({
+                "query": query,
+                "expected": expected_title,
+                "titles": results.pages.iter().map(|page| &page.title).collect::<Vec<_>>(),
+            })
+        );
         assert_eq!(results.meaning_search_status, "ready");
         assert_eq!(
             results.pages.first().map(|page| page.title.as_str()),

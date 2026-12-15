@@ -64,73 +64,64 @@ impl VisualClaim {
 }
 
 impl Application {
-    pub(super) fn discover_visual_jobs(&mut self) -> Result<()> {
-        for entry in fs::read_dir(self.root.join("sources"))? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let Some(mut page) = self.readable_source_entry(&entry) else {
-                continue;
-            };
-            let Some(version_id) = page.info.pending_version_id.clone() else {
-                continue;
-            };
-            let generation = self.source_generation(&page.info.source_id)?;
-            let previous_count = page.info.visual_jobs.len();
-            page.info
-                .visual_jobs
-                .retain(|job| job.generation == generation);
-            let Some(version) = page
+    pub(super) fn discover_visual_jobs(&mut self, page: &mut SourcePage) -> Result<()> {
+        let Some(version_id) = page.info.pending_version_id.clone() else {
+            return Ok(());
+        };
+        let generation = self.source_generation(&page.info.source_id)?;
+        let previous_count = page.info.visual_jobs.len();
+        page.info
+            .visual_jobs
+            .retain(|job| job.generation == generation);
+        let Some(version) = page
+            .info
+            .versions_seen
+            .iter()
+            .find(|v| v.source_version_id == version_id)
+        else {
+            return Ok(());
+        };
+        let targets: Vec<Option<u64>> = if crate::photo::is_photo(&version.format) {
+            vec![None]
+        } else if is_video_format(&version.format) {
+            candidate_audio_processing(&page.info, &version_id)
+                .filter(|audio| audio.state == "complete")
+                .map(|audio| {
+                    audio
+                        .frames
+                        .iter()
+                        .filter(|frame| frame.requested_ms % 30_000 == 0)
+                        .map(|frame| Some(frame.requested_ms))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut changed = previous_count != page.info.visual_jobs.len();
+        for frame_ms in targets {
+            if !page
                 .info
-                .versions_seen
+                .visual_jobs
                 .iter()
-                .find(|v| v.source_version_id == version_id)
-            else {
-                continue;
-            };
-            let targets: Vec<Option<u64>> = if crate::photo::is_photo(&version.format) {
-                vec![None]
-            } else if is_video_format(&version.format) {
-                candidate_audio_processing(&page.info, &version_id)
-                    .filter(|audio| audio.state == "complete")
-                    .map(|audio| {
-                        audio
-                            .frames
-                            .iter()
-                            .filter(|frame| frame.requested_ms % 30_000 == 0)
-                            .map(|frame| Some(frame.requested_ms))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let mut changed = previous_count != page.info.visual_jobs.len();
-            for frame_ms in targets {
-                if !page
-                    .info
-                    .visual_jobs
-                    .iter()
-                    .any(|job| job.source_version_id == version_id && job.frame_ms == frame_ms)
-                {
-                    page.info.visual_jobs.push(VisualJob {
-                        source_version_id: version_id.clone(),
-                        generation: generation.clone(),
-                        frame_ms,
-                        attempts: 0,
-                        retry_at_ms: 0,
-                        state: "pending".into(),
-                        detail: "Local visual interpretation is queued.".into(),
-                        result: None,
-                    });
-                    changed = true;
-                }
+                .any(|job| job.source_version_id == version_id && job.frame_ms == frame_ms)
+            {
+                page.info.visual_jobs.push(VisualJob {
+                    source_version_id: version_id.clone(),
+                    generation: generation.clone(),
+                    frame_ms,
+                    attempts: 0,
+                    retry_at_ms: 0,
+                    state: "pending".into(),
+                    detail: "Local visual interpretation is queued.".into(),
+                    result: None,
+                });
+                changed = true;
             }
-            if changed {
-                self.write_source_page(&mut page)?;
-                self.index_page(&page.info)?;
-            }
+        }
+        if changed {
+            self.write_source_page(page)?;
+            self.index_page(&page.info)?;
         }
         Ok(())
     }
@@ -165,16 +156,19 @@ impl Application {
     pub fn claim_due_visual_job_at(&mut self, now: u64) -> Result<Option<VisualClaim>> {
         self.require_integrity_recovered()?;
         self.recover_source_removals()?;
-        self.discover_visual_jobs()?;
         let mut selected = None;
-        for entry in fs::read_dir(self.root.join("sources"))? {
-            let entry = entry?;
+        let mut seen = HashSet::new();
+        while let Some(entry) = self.visual_scan.next(&self.root, &mut seen)? {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let Some(page) = self.readable_source_entry(&entry) else {
+            let Some(mut page) = self.readable_source_entry(&entry) else {
                 continue;
             };
+            self.discover_visual_jobs(&mut page)?;
+            if page.info.visual_jobs.is_empty() {
+                continue;
+            }
             let generation = self.source_generation(&page.info.source_id)?;
             if let Some(job) = page.info.visual_jobs.iter().find(|job| {
                 (job.state == "pending" || job.state == "processing")

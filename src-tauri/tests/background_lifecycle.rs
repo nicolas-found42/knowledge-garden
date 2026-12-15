@@ -497,3 +497,189 @@ Historical page.
     control.stop();
     worker.join().unwrap();
 }
+
+/// Emulate login by starting a new hidden worker and sleep by suspending only
+/// that test process. No desktop, LaunchAgent registration or Keychain access.
+#[cfg(unix)]
+#[test]
+fn hidden_process_resumes_after_suspension_and_a_fresh_login_process() {
+    use std::process::Command;
+    const CHILD: &str = "KG_LIFECYCLE_TEST_DIRECTORY";
+    if let Some(path) = std::env::var_os(CHILD).filter(|_| {
+        // SAFETY: getppid only reads the calling process’s parent ID.
+        let parent = unsafe { libc::getppid() }.to_string();
+        std::env::args().skip(1).eq([
+            "--exact",
+            "hidden_process_resumes_after_suspension_and_a_fresh_login_process",
+            "--nocapture",
+        ]) && std::env::var("KG_LIFECYCLE_PARENT").ok().as_deref() == Some(parent.as_str())
+    }) {
+        let temp = std::path::PathBuf::from(path);
+        let root = temp.join("collection");
+        let incoming = temp.join("incoming");
+        let app = Arc::new(Mutex::new(Application::open(&root).unwrap()));
+        let control = BackgroundControl::new(false);
+        let events = observe(&control);
+        let worker = spawn_worker(
+            Arc::clone(&app),
+            Arc::new(Offline),
+            Arc::clone(&control),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+        wait_turn(&events, 1);
+        assert!(!control.status().reader_visible);
+        let inspect = |count: usize| {
+            let app = app.lock().unwrap();
+            let current = app.list_sources(0).unwrap().sources;
+            assert_eq!(current.len(), count);
+            let first = current.iter().find(|s| s.title == "first").unwrap();
+            assert_eq!(
+                fs::read(app.original_path(&first.source_id).unwrap()).unwrap(),
+                b"First queued observation."
+            );
+            first.source_id.clone()
+        };
+        if temp.join("second-login").exists() {
+            assert_eq!(
+                inspect(3),
+                fs::read_to_string(temp.join("identity")).unwrap()
+            );
+        } else {
+            let id = inspect(1);
+            fs::write(temp.join("identity"), &id).unwrap();
+            // SAFETY: raise targets only the current disposable subprocess.
+            assert_eq!(unsafe { libc::raise(libc::SIGSTOP) }, 0);
+            control.wake();
+            wait_turn(&events, 2);
+            assert_eq!(inspect(1), id);
+            assert_eq!(
+                app.lock().unwrap().list_watched_directories().unwrap()[0].state,
+                "unavailable"
+            );
+            fs::rename(temp.join("absent"), &incoming).unwrap();
+            control.reader_visible(true);
+            control.wake();
+            wait_turn(&events, 3);
+            assert_eq!(inspect(2), id);
+        }
+        control.stop();
+        worker.join().unwrap();
+        Application::record_controlled_shutdown(&root).unwrap();
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let incoming = temp.path().join("incoming");
+    fs::create_dir(&incoming).unwrap();
+    fs::write(incoming.join("first.txt"), "First queued observation.").unwrap();
+    Application::open(temp.path().join("collection"))
+        .unwrap()
+        .watch_directory(&incoming)
+        .unwrap();
+    let launch = || {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hidden_process_resumes_after_suspension_and_a_fresh_login_process",
+                "--nocapture",
+            ])
+            .env(CHILD, temp.path())
+            .env("KG_LIFECYCLE_PARENT", std::process::id().to_string())
+            .spawn()
+            .unwrap()
+    };
+    let mut child = launch();
+    let pid = child.id() as libc::pid_t;
+    let started = Instant::now();
+    loop {
+        let mut status = 0;
+        // SAFETY: pid belongs to the child just spawned, and status is writable.
+        let observed = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) };
+        if observed == pid {
+            assert!(
+                libc::WIFSTOPPED(status),
+                "child exited before suspension {status}"
+            );
+            break;
+        }
+        if started.elapsed() > Duration::from_secs(90) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("worker never suspended");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let change = (|| -> std::io::Result<()> {
+        fs::write(incoming.join("second.txt"), "Added while suspended.")?;
+        fs::rename(&incoming, temp.path().join("absent"))
+    })();
+    // SAFETY: only resume the stopped test child, including on fixture errors.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    assert!(child.wait().unwrap().success());
+    change.unwrap();
+    fs::write(incoming.join("third.txt"), "Added after Quit.").unwrap();
+    fs::write(temp.path().join("second-login"), "").unwrap();
+    let mut restarted = launch();
+    eprintln!(
+        "Suspended and resumed PID {pid}. New login worker PID {}.",
+        restarted.id()
+    );
+    assert!(restarted.wait().unwrap().success());
+}
+
+#[test]
+fn active_watch_drains_without_idle_polling_or_restarting_finished_folders() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = Application::open(temp.path().join("collection")).unwrap();
+    for (folder, count) in [("small", 1), ("large", 12)] {
+        let path = temp.path().join(folder);
+        fs::create_dir(&path).unwrap();
+        for n in 0..count {
+            fs::write(path.join(format!("{n}.bin")), [0xff, n, count]).unwrap();
+        }
+        app.watch_directory(&path).unwrap();
+    }
+    let app = Arc::new(Mutex::new(app));
+    let control = BackgroundControl::new(false);
+    let events = observe(&control);
+    let worker = spawn_worker(
+        Arc::clone(&app),
+        Arc::new(Offline),
+        Arc::clone(&control),
+        Duration::from_secs(3600),
+    )
+    .unwrap();
+    // An hour-long idle timeout makes a second turn impossible unless the
+    // worker actually recognizes and continues the outstanding scan.
+    for turn in 1..=15 {
+        wait_turn(&events, turn);
+        if app
+            .lock()
+            .unwrap()
+            .list_watched_directories()
+            .unwrap()
+            .iter()
+            .all(|watch| watch.state == "watching")
+        {
+            break;
+        }
+    }
+    let turns = control.status().completed_turns;
+    std::thread::sleep(Duration::from_millis(250));
+    let settled = control.status().completed_turns;
+    control.stop();
+    worker.join().unwrap();
+    assert!(turns > 1);
+    assert_eq!(turns, settled, "finished scans must return to idle");
+    let app = app.lock().unwrap();
+    assert_eq!(app.list_sources(0).unwrap().sources.len(), 13);
+    let watches = app.list_watched_directories().unwrap();
+    assert!(watches.iter().all(|watch| watch.state == "watching"));
+    assert_eq!(
+        watches
+            .iter()
+            .map(|watch| watch.processed_files)
+            .sum::<u64>(),
+        13
+    );
+}

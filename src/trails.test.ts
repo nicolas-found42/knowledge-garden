@@ -271,3 +271,19 @@ it("refreshes a saved stop row when its current availability changes during trav
   await screen.findByText(/^unavailable: Formerly available/);
   expect(screen.queryByText(/^available: Formerly available/)).toBeNull();
 });
+
+it("retains the active stop, scroll and keyboard focus while saved stops resolve", async () => {
+  const { panel } = setup();
+  const stops = [stop("First"), stop("Last")];
+  panel.replace(stops, stops[1].stop_id);
+  const button = () =>
+    screen.getByRole("button", { name: "Read trail stop 2: Last" });
+  button().focus();
+  const host = button().closest("aside")!;
+  host.scrollTop = 87;
+  await screen.findByText(/available: Last/);
+  expect(panel.selectedStop()).toBe(stops[1].stop_id);
+  expect(button().getAttribute("aria-current")).toBe("step");
+  expect(document.activeElement).toBe(button());
+  expect(host.scrollTop).toBe(87);
+});

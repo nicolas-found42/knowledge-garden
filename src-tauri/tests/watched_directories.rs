@@ -2318,3 +2318,38 @@ fn unregister_repository_preserves_picker_acquisition_of_same_file() {
     let app = open(&collection);
     assert!(app.open_source(&picked.info.source_id).is_ok());
 }
+
+#[test]
+fn a_recent_revision_shares_a_semantic_turn_with_the_bulk_backlog() {
+    let temp = tempdir().unwrap();
+    let mut app = Application::open(temp.path().join("collection")).unwrap();
+    let incoming = temp.path().join("incoming");
+    fs::create_dir(&incoming).unwrap();
+    for n in 0..5 {
+        fs::write(
+            incoming.join(format!("note-{n}.txt")),
+            format!("Field observation number {n}."),
+        )
+        .unwrap();
+    }
+    app.watch_directory(&incoming).unwrap();
+    scan(&mut app);
+    let changed = app
+        .list_sources(0)
+        .unwrap()
+        .sources
+        .into_iter()
+        .find(|source| source.title == "note-4")
+        .unwrap();
+    fs::write(
+        incoming.join("note-4.txt"),
+        "Field observation number four, measured again.",
+    )
+    .unwrap();
+    scan(&mut app);
+    let jobs = app.claim_due_semantic_jobs(2).unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].source_id, changed.source_id);
+    assert!(jobs[0].source_text.contains("measured again"));
+    assert_ne!(jobs[1].source_id, changed.source_id);
+}

@@ -2790,7 +2790,7 @@ it("retrieves only the supplied URL, displays its origin, and keeps a failed add
   ).toBeTruthy();
 });
 
-it("searches durable page results with combined filters and restores the exact result view after opening one", async () => {
+it("restores Back to filtered results after reopening the reader on a source", async () => {
   const api = testApi();
   const results: PageSearchResults = {
     pages: [
@@ -2892,6 +2892,11 @@ it("searches durable page results with combined filters and restores the exact r
     ),
   ).toBeTruthy();
   expect(screen.getByRole("link", { name: "Open original" })).toBeTruthy();
+  dispose();
+  dispose = await mountReader(root, api);
+  expect(
+    await screen.findByRole("article", { name: "Riverside notes" }),
+  ).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "Back" }));
   expect(
     await screen.findByRole("heading", { name: "Search your garden" }),
@@ -3002,7 +3007,7 @@ it("opens a conversation match with its neighboring messages and restores the re
   );
 });
 
-it("sends remembered-meaning searches through shared page results and restores keyword mode from its filter", async () => {
+it("keeps meaning search usable while a new source is being indexed", async () => {
   const api = testApi();
   api.searchPages = vi.fn().mockResolvedValue({
     pages: [],
@@ -3010,7 +3015,7 @@ it("sends remembered-meaning searches through shared page results and restores k
     available_tags: [],
     available_formats: [],
     available_statuses: [],
-    meaning_search_status: "missing_assets: local bundle missing",
+    meaning_search_status: "indexing",
   } satisfies PageSearchResults);
   const root = document.createElement("div");
   document.body.append(root);
@@ -3033,11 +3038,7 @@ it("sends remembered-meaning searches through shared page results and restores k
     );
   });
   expect(await screen.findByText(/No matching pages/)).toBeTruthy();
-  expect(
-    screen.getByText(
-      /Meaning search is unavailable: missing_assets: local bundle missing/,
-    ),
-  ).toBeTruthy();
+  expect(screen.getByText(/New sources are still being indexed/)).toBeTruthy();
   await user.click(
     screen.getByRole("button", { name: "Remove Meaning search filter" }),
   );
@@ -4974,8 +4975,21 @@ it("restores the last page, scope, filters, selection, and scroll without a save
     "Riverside",
   );
   await user.click(screen.getByRole("checkbox", { name: "Tag riverside" }));
-  fireEvent.submit(root.querySelector(".search-form")!);
-  await screen.findByRole("button", { name: /Observation V17/ });
+  const submitted = root.querySelector(".search-form")!;
+  fireEvent.submit(submitted);
+  await waitFor(() => expect(submitted.isConnected).toBe(false));
+  const selected = screen.getByRole("button", {
+    name: /Observation V17/,
+  });
+  selected.focus();
+  expect(document.activeElement).toBe(selected);
+  screen.getByRole("main").scrollTop = 283;
+  fireEvent.scroll(screen.getByRole("main"));
+  window.dispatchEvent(new Event("pagehide"));
+  const stored = JSON.parse(
+    localStorage.getItem("knowledge-garden:last-navigation")!,
+  );
+  expect(stored).toMatchObject({ selectedPageId: "page-v17", scrollTop: 283 });
   dispose?.();
   dispose = undefined;
 
@@ -5008,6 +5022,10 @@ it("restores the last page, scope, filters, selection, and scroll without a save
   document.body.append(secondRoot);
   dispose = await mountReader(secondRoot, reopened);
   await screen.findByRole("heading", { name: "Search your garden" });
+  expect(screen.getByRole("main").scrollTop).toBe(283);
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: /Observation V17/ }),
+  );
   expect(reopened.searchPages).toHaveBeenCalledWith(
     expect.objectContaining({ query: "Riverside", tags: ["riverside"] }),
   );
@@ -5100,4 +5118,147 @@ it("previews a located email part from its source", async () => {
   expect(
     (await screen.findByLabelText("Retained container part")).textContent,
   ).toContain("Three trees are in the garden.");
+});
+
+it("returns focus to each disclosure without losing a URL draft or stealing Escape elsewhere", async () => {
+  const root = document.createElement("div");
+  document.body.append(root);
+  const api = Object.assign(testApi(), {
+    checkLocalVisualModel: vi.fn(),
+    checkJevConnection: vi.fn(),
+  });
+  api.listSources = vi
+    .fn()
+    .mockResolvedValue({ sources: [riverside.info], next_offset: null });
+  dispose = await mountReader(root, api);
+  const user = userEvent.setup();
+  const url = screen.getByRole("button", { name: "Add URL" });
+  await user.click(url);
+  await user.keyboard("https://example.com/{Escape}");
+  expect(document.activeElement).toBe(url);
+  expect(url.getAttribute("aria-expanded")).toBe("false");
+  await user.keyboard("{Enter}");
+  expect(screen.getByDisplayValue("https://example.com/")).toBe(
+    document.activeElement,
+  );
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(document.activeElement).toBe(url);
+  for (const name of ["Processing setup", "Sources"]) {
+    const trigger = screen.getByRole("button", { name });
+    await user.click(trigger);
+    if (name === "Processing setup") await user.tab();
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  }
+  const search = screen.getByRole("button", { name: "Search" });
+  search.focus();
+  await user.keyboard("{Escape}");
+  expect(document.activeElement).toBe(search);
+});
+
+it("keeps the keyboard in a URL draft while background processing refreshes the current source", async () => {
+  const interval = vi.spyOn(window, "setInterval");
+  const root = document.createElement("div");
+  document.body.append(root);
+  const api = testApi();
+  api.openSource = vi.fn().mockResolvedValue({
+    ...riverside,
+    markdown: "updated",
+    body: "# Updated report",
+  });
+  dispose = await mountReader(root, api);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Add source" }));
+  await screen.findByRole("article");
+  await user.click(screen.getByRole("button", { name: "Add URL" }));
+  const input = screen.getByLabelText("Web address");
+  await user.keyboard("https://example.com/");
+  const tick = interval.mock.calls.find(
+    ([, delay]) => delay === 3000,
+  )![0] as () => void;
+  tick();
+  await screen.findByText("Updated report");
+  expect(document.activeElement).toBe(input);
+  interval.mockRestore();
+});
+
+it("keeps an unfinished search and keyboard focus during a watched import", async () => {
+  const api = testApi();
+  let revision = 1;
+  api.collectionStatus = vi.fn(async () => ({
+    revision,
+    complete: true,
+    diagnostics: [],
+  }));
+  const root = document.createElement("div");
+  document.body.append(root);
+  vi.useFakeTimers();
+  dispose = await mountReader(root, api);
+  fireEvent.click(screen.getByRole("button", { name: "Search" }));
+  await vi.advanceTimersByTimeAsync(1);
+  const input = screen.getByRole("searchbox", { name: "Words or title" });
+  input.focus();
+  fireEvent.input(input, { target: { value: "Unsubmitted Riverside" } });
+  revision++;
+  await vi.advanceTimersByTimeAsync(3100);
+  expect(api.collectionStatus).toHaveBeenCalledTimes(2);
+  expect(
+    screen.getByRole("searchbox", { name: "Words or title" }),
+  ).toHaveProperty("value", "Unsubmitted Riverside");
+  expect(document.activeElement).toBe(input);
+  expect(api.searchPages).toHaveBeenCalledTimes(1);
+  input.blur();
+  await vi.advanceTimersByTimeAsync(3100);
+  expect(api.searchPages).toHaveBeenCalledTimes(2);
+  expect(api.searchPages).toHaveBeenLastCalledWith(
+    expect.objectContaining({ query: "" }),
+  );
+  expect(
+    screen.getByRole("searchbox", { name: "Words or title" }),
+  ).toHaveProperty("value", "Unsubmitted Riverside");
+  await vi.advanceTimersByTimeAsync(3100);
+  expect(api.searchPages).toHaveBeenCalledTimes(2);
+});
+
+it("returns to a fresh filtered search if the last page disappeared while closed", async () => {
+  const api = testApi();
+  api.openSource = vi.fn().mockRejectedValue(new Error("Source was removed."));
+  const request = {
+    query: "Riverside",
+    tags: ["fieldwork"],
+    mode: "keyword",
+    offset: 0,
+  };
+  localStorage.setItem(
+    "knowledge-garden:last-navigation",
+    JSON.stringify({
+      kind: "source",
+      sourceId: "source-removed",
+      scrollTop: 100,
+      windowScroll: 0,
+      returnTo: {
+        kind: "search",
+        request,
+        selectedPageId: "page-removed",
+        scrollTop: 82,
+        windowScroll: 0,
+      },
+    }),
+  );
+  const root = document.createElement("div");
+  document.body.append(root);
+  dispose = await mountReader(root, api);
+  expect(
+    screen.getByRole("searchbox", { name: "Words or title" }),
+  ).toHaveProperty("value", "Riverside");
+  expect(screen.getByRole("main").scrollTop).toBe(82);
+  expect(
+    screen.getByText(/The last page could not be opened.*Source was removed/),
+  ).toBeTruthy();
+  const stored = JSON.parse(
+    localStorage.getItem("knowledge-garden:last-navigation")!,
+  );
+  expect(stored.kind).toBe("search");
+  expect(stored.request).toMatchObject(request);
 });

@@ -59,12 +59,21 @@ export function renderCollection(
       { group: value.group, offset: value.offset },
     ]),
   );
+  const memberId = (group: CollectionGroup, item: CollectionItem) =>
+    JSON.stringify([group.group_id, item.page_id]);
+  const openers = new Map<string, string>();
   function collapse(groupId: string) {
     requests.delete(groupId);
     waiting.delete(groupId);
     wanted.delete(groupId);
     delete state.expanded[groupId];
-    draw();
+    draw(
+      openers.get(groupId) ??
+        panel.querySelector<HTMLElement>(
+          `[data-open-scope="${CSS.escape(groupId)}"]`,
+        )?.dataset.focusId,
+    );
+    openers.delete(groupId);
   }
   async function groups(offset: number) {
     const nextScope = JSON.stringify([state.axis, state.query, offset]);
@@ -74,6 +83,7 @@ export function renderCollection(
       requests.clear();
       waiting.clear();
       wanted.clear();
+      openers.clear();
     }
     const current = ++generation;
     try {
@@ -97,7 +107,17 @@ export function renderCollection(
       state.expanded = {};
       state.offset = offset;
       state.result = result;
-      draw();
+      const focusId =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement.dataset.focusId
+          : null;
+      const paging =
+        focusId === "collection-previous" || focusId === "collection-next";
+      draw(
+        scopeChanged && paging && result.groups.length
+          ? `collection-group-${result.groups[0].group_id}`
+          : undefined,
+      );
       await Promise.all(
         reopen.map((previous) =>
           members(
@@ -140,7 +160,18 @@ export function renderCollection(
         return;
       }
       state.expanded[group.group_id] = { group, offset, members: result };
-      draw();
+      // A response can arrive after the reader has moved elsewhere.
+      const active = document.activeElement;
+      const id = group.group_id;
+      let destination: string | undefined;
+      if (active instanceof HTMLElement && panel.contains(active)) {
+        if (active.dataset.pageGroup === id && result.items.length) {
+          destination = memberId(group, result.items[0]);
+        } else if (active.dataset.openScope === id) {
+          destination = `collection-close-${id}`;
+        }
+      }
+      draw(destination);
     } catch (error) {
       if (current()) report(error);
     } finally {
@@ -159,12 +190,13 @@ export function renderCollection(
     value.addEventListener("click", action);
     return value;
   }
-  function draw() {
+  function draw(destination?: string) {
     if (!panel.isConnected) return;
     const scroll = host.scrollTop;
+    const active = document.activeElement;
     const focus =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement.dataset.focusId
+      active instanceof HTMLElement && panel.contains(active)
+        ? active.dataset.focusId
         : undefined;
     panel.className = `collection-overview collection-${state.presentation}`;
     panel.replaceChildren(
@@ -293,7 +325,7 @@ export function renderCollection(
           const choice = button(
             item.title,
             () => open(item),
-            `collection-item-${item.page_id}`,
+            memberId(group, item),
           );
           choice.setAttribute(
             "aria-pressed",
@@ -306,20 +338,25 @@ export function renderCollection(
               ` · ${item.kind} · ${item.format} · ${item.processing_status}`,
             ),
           );
-          if (item.page_type === "source")
-            row.append(
-              button(
-                "Expand source neighborhood",
-                () => {
-                  void members({
-                    group_id: `source:${item.source_id}`,
-                    label: item.title,
-                    members: 0,
-                  });
-                },
-                `collection-neighborhood-${item.page_id}`,
-              ),
+          if (item.page_type === "source") {
+            const id = `source:${item.source_id}`;
+            const opener = `collection-neighborhood-${memberId(group, item)}`;
+            const expand = button(
+              "Expand source neighborhood",
+              () => {
+                openers.set(id, opener);
+                void members({ group_id: id, label: item.title, members: 0 });
+              },
+              opener,
             );
+            expand.dataset.openScope = id;
+            expand.setAttribute(
+              "aria-label",
+              `Expand source neighborhood for ${item.title}`,
+            );
+            expand.setAttribute("aria-expanded", String(!!state.expanded[id]));
+            row.append(expand);
+          }
           items.append(row);
         }
         entry.append(items);
@@ -343,13 +380,18 @@ export function renderCollection(
         "aria-label",
         `Expanded scope: ${expanded.group.label}`,
       );
+      const close = button(
+        "Collapse expanded scope",
+        () => collapse(expanded.group.group_id),
+        `collection-close-${expanded.group.group_id}`,
+      );
+      close.setAttribute(
+        "aria-label",
+        `Collapse expanded scope for ${expanded.group.label}`,
+      );
       neighborhood.append(
         node("h2", expanded.group.label),
-        button(
-          "Collapse expanded scope",
-          () => collapse(expanded.group.group_id),
-          `collection-close-${expanded.group.group_id}`,
-        ),
+        close,
         node(
           "p",
           expanded.group.group_id.startsWith("source:")
@@ -359,11 +401,7 @@ export function renderCollection(
       );
       for (const item of expanded.members.items)
         neighborhood.append(
-          button(
-            item.title,
-            () => open(item),
-            `collection-neighbor-${item.page_id}`,
-          ),
+          button(item.title, () => open(item), memberId(expanded.group, item)),
         );
       appendMemberPages(
         neighborhood,
@@ -412,10 +450,21 @@ export function renderCollection(
         ),
       );
     host.scrollTop = scroll;
-    if (focus)
-      panel
-        .querySelector<HTMLElement>(`[data-focus-id="${CSS.escape(focus)}"]`)
-        ?.focus({ preventScroll: true });
+    const find = (id: string) =>
+      panel.querySelector<HTMLElement>(`[data-focus-id="${CSS.escape(id)}"]`);
+    const target = destination && find(destination);
+    if (target) target.focus();
+    else if (focus) {
+      const control = find(focus) ?? axis;
+      control.focus({ preventScroll: true });
+      if (control === filter && active instanceof HTMLInputElement) {
+        filter.setSelectionRange(
+          active.selectionStart,
+          active.selectionEnd,
+          active.selectionDirection ?? "none",
+        );
+      }
+    }
   }
   function appendMemberPages(
     container: HTMLElement,
@@ -423,26 +472,19 @@ export function renderCollection(
     offset: number,
     result: CollectionMembers,
   ) {
-    if (offset > 0)
-      container.append(
-        button(
-          `Previous members of ${group.label}`,
-          () => {
-            void members(group, Math.max(0, offset - 50));
-          },
-          `collection-members-prev-${group.group_id}`,
-        ),
+    const page = (label: string, direction: string, next: number) => {
+      const control = button(
+        `${label} members of ${group.label}`,
+        () => {
+          void members(group, next);
+        },
+        `collection-members-${direction}-${group.group_id}`,
       );
-    if (result.next_offset !== null)
-      container.append(
-        button(
-          `More members of ${group.label}`,
-          () => {
-            void members(group, result.next_offset!);
-          },
-          `collection-members-next-${group.group_id}`,
-        ),
-      );
+      control.dataset.pageGroup = group.group_id;
+      container.append(control);
+    };
+    if (offset > 0) page("Previous", "prev", Math.max(0, offset - 50));
+    if (result.next_offset !== null) page("More", "next", result.next_offset);
   }
   function drawCanvas() {
     const figure = node("figure");

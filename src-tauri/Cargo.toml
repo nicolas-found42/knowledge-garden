@@ -41,3 +41,11 @@ zip = { version = "=9.1.2", default-features = false, features = ["deflate"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
 tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
 usearch = "=2.26.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"
+
+# Verification hashes retained originals and recovery snapshots on each pass.
+# Keep test assertions and overflow checks while using optimized SHA instructions.
+[profile.test.package."sha2@0.11"]
+opt-level = 3

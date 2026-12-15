@@ -10,7 +10,6 @@ use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    process::Command,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -32,17 +31,14 @@ pub trait SystemOneTransport: Send + Sync {
 }
 
 pub struct OpenRouterSystemOneTransport {
-    client: Client,
+    client: OnceLock<Client>,
     endpoint: String,
 }
 
 impl Default for OpenRouterSystemOneTransport {
     fn default() -> Self {
         Self {
-            client: Client::builder()
-                .timeout(Duration::from_secs(45))
-                .build()
-                .unwrap_or_else(|_| Client::new()),
+            client: OnceLock::new(),
             endpoint: OPENROUTER_SYSTEM_ONE.into(),
         }
     }
@@ -77,8 +73,23 @@ impl SystemOneTransport for OpenRouterSystemOneTransport {
                     .into(),
             ));
         }
+        if self.client.get().is_none() {
+            let client = Client::builder()
+                .timeout(Duration::from_secs(45))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| {
+                    ProviderError::unavailable(
+                        "The Jev connection could not be initialized.".into(),
+                        crate::semantic::ProviderAvailability::Network,
+                    )
+                })?;
+            let _ = self.client.set(client);
+        }
         let response = self
             .client
+            .get()
+            .expect("Jev client was initialized")
             .post(&self.endpoint)
             .bearer_auth(api_key)
             .header("Accept", "application/json")
@@ -109,7 +120,17 @@ impl SystemOneTransport for OpenRouterSystemOneTransport {
         if !status.is_success() {
             return Err(provider_http_error(status.as_u16(), retry_after_ms));
         }
-        let body = response.json::<Value>().map_err(|_| {
+        // A connection may disappear after the headers or midway through the
+        // response. Only complete, malformed JSON spends the response budget.
+        let bytes = response.bytes().map_err(|_| {
+            let mut error = ProviderError::unavailable(
+                "The Jev connection was interrupted while receiving the result. Pending work will retry automatically.".into(),
+                crate::semantic::ProviderAvailability::Network,
+            );
+            error.retry_after_ms = retry_after_ms;
+            error
+        })?;
+        let body = serde_json::from_slice::<Value>(&bytes).map_err(|_| {
             ProviderError::recoverable(
                 "Jev returned a malformed response; semantic work will retry automatically.".into(),
             )
@@ -144,6 +165,7 @@ fn retry_after_millis(value: &str) -> Option<u64> {
 fn provider_http_error(code: u16, retry_after_ms: Option<u64>) -> ProviderError {
     use crate::semantic::ProviderAvailability;
     let cause = match code {
+        300..=399 => Some(ProviderAvailability::CapabilityUnavailable),
         401 => Some(ProviderAvailability::Authentication),
         402 | 429 => Some(ProviderAvailability::Quota),
         403 => Some(ProviderAvailability::CapabilityUnavailable),
@@ -2937,61 +2959,82 @@ fn authentication_unavailable(message: String) -> ProviderError {
     )
 }
 
-fn keychain_credential(account: &str) -> std::result::Result<String, ProviderError> {
-    let mut child = crate::processes::spawn(Command::new("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-a",
-            account,
-            "-w",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null()))
-        .map_err(|_| authentication_unavailable(
-            "Jev is waiting for macOS Keychain authorization; semantic work will retry automatically.".into(),
-        ))?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(authentication_unavailable(
-                    "Jev is waiting for macOS Keychain authorization; semantic work will retry automatically.".into(),
-                ));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(authentication_unavailable(
-                    "Jev could not read the Knowledge Garden key from macOS Keychain; semantic work will retry automatically.".into(),
-                ));
-            }
+// The login worker and a setup check can overlap. Keep the interaction
+// lock for this process's lifetime so one thread cannot release it while
+// another is reading a password. Never invoke the interactive security CLI.
+#[cfg(target_os = "macos")]
+fn keychain_credential(account: &str) -> Result<String, ProviderError> {
+    use security_framework::os::macos::{
+        keychain::{KeychainUserInteractionLock, SecKeychain},
+        passwords::find_generic_password,
+    };
+    static GUARD: OnceLock<Option<KeychainUserInteractionLock>> = OnceLock::new();
+    silent_credential(
+        || {
+            GUARD
+                .get_or_init(|| SecKeychain::disable_user_interaction().ok())
+                .is_some()
+                && matches!(SecKeychain::user_interaction_allowed(), Ok(false))
+        },
+        || {
+            let (value, _) = find_generic_password(None, KEYCHAIN_SERVICE, account).ok()?;
+            std::str::from_utf8(&value).ok().map(str::to_owned)
+        },
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_credential(_: &str) -> Result<String, ProviderError> {
+    Err(authentication_unavailable(
+        "Jev needs OPENROUTER_API_KEY.".into(),
+    ))
+}
+
+fn silent_credential(
+    interaction_disabled: impl FnOnce() -> bool,
+    read: impl FnOnce() -> Option<String>,
+) -> Result<String, ProviderError> {
+    let unavailable = || {
+        authentication_unavailable(
+        "Jev needs OPENROUTER_API_KEY or a key readable without a macOS prompt. Pending work will retry automatically.".into(),
+    )
+    };
+    if !interaction_disabled() {
+        return Err(unavailable());
+    }
+    let value = read().ok_or_else(unavailable)?;
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(unavailable());
+    }
+    Ok(value.to_owned())
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::silent_credential;
+    use crate::semantic::ProviderAvailability;
+
+    #[test]
+    fn repeated_retries_never_read_credentials_without_confirmed_silent_access() {
+        for _ in 0..100 {
+            let err = silent_credential(|| false, || panic!("interactive read")).unwrap_err();
+            assert_eq!(err.availability, Some(ProviderAvailability::Authentication));
+            assert!(err.retryable);
         }
     }
-    let output = child.wait_with_output().map_err(|_| authentication_unavailable(
-        "Jev could not read the Knowledge Garden key from macOS Keychain; semantic work will retry automatically.".into(),
-    ))?;
-    if !output.status.success() {
-        return Err(authentication_unavailable(
-            "Jev is waiting for macOS Keychain authorization; semantic work will retry automatically.".into(),
-        ));
+
+    #[test]
+    fn denied_or_empty_credentials_stay_queued_and_can_recover() {
+        for value in [None, Some("  ".to_owned())] {
+            let err = silent_credential(|| true, || value).unwrap_err();
+            assert_eq!(err.availability, Some(ProviderAvailability::Authentication));
+        }
+        assert_eq!(
+            silent_credential(|| true, || Some(" fixture ".into())).unwrap(),
+            "fixture"
+        );
     }
-    let value = String::from_utf8(output.stdout).map_err(|_| authentication_unavailable(
-        "The Knowledge Garden Keychain value is not valid text; semantic work will retry automatically.".into(),
-    ))?.trim().to_owned();
-    if value.is_empty() {
-        return Err(authentication_unavailable(
-            "Jev is waiting for an OpenRouter key in the Knowledge Garden Keychain; semantic work will retry automatically.".into(),
-        ));
-    }
-    Ok(value)
 }
 
 #[cfg(test)]

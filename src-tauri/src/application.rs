@@ -17,7 +17,7 @@ mod visual;
 pub use visual::VisualClaim;
 pub mod watched;
 use crate::extraction::{LocalExtractor, SourceExtractor};
-use crate::meaning::{MeaningFilters, MeaningSearch};
+use crate::meaning::{EmbeddingJob, MeaningFilters, MeaningSearch, PreparedEmbedding};
 use crate::media::{
     AudioInfo, AudioProcessingInfo, AudioProcessor, MediaGap, MediaInfo, NativeAudioProcessor,
     VideoFrameEvidence, MAX_AUDIO_SEGMENT_MS,
@@ -634,9 +634,15 @@ pub struct Application {
     fail_after_publication_files: Option<usize>,
     source_recovery_failpoint: Option<String>,
     meaning_search: Option<MeaningSearch>,
+    watch_embedding: WatchEmbedding,
     meaning_search_status: String,
     watch_readers: HashMap<String, fs::ReadDir>,
     watch_cursor: usize,
+    continuing_watch_cursor: usize,
+    recent_revision: Option<String>,
+    semantic_scan: WorkScan,
+    visual_scan: WorkScan,
+    audio_scan: WorkScan,
     collection_scan: Option<reconciliation::Scan>,
     collection_reconcile_pending: bool,
     #[cfg(test)]
@@ -786,6 +792,9 @@ fn initialize_collection_index(index: &Connection) -> Result<()> {
                  date_start TEXT, date_end TEXT, entry TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS timeline_dates ON timeline_entries(date_meaning, date_start, date_end, entry_id);
+             CREATE TABLE IF NOT EXISTS search_rowids (
+                 page_id TEXT PRIMARY KEY, fts_rowid INTEGER NOT NULL
+             ) WITHOUT ROWID;
              CREATE VIRTUAL TABLE IF NOT EXISTS page_search USING fts5(
                  page_id UNINDEXED,
                  source_id UNINDEXED,
@@ -804,7 +813,47 @@ fn initialize_collection_index(index: &Connection) -> Result<()> {
              );",
         )?;
     index.execute_batch(boolean::SCHEMA)?;
+    index.execute_batch(
+        "CREATE INDEX IF NOT EXISTS query_page_format ON query_page_metadata(format);",
+    )?;
     Ok(())
+}
+
+// These are scheduling hints only. Leases and results stay in the source
+// records. Reopening the application always starts a fresh directory walk.
+#[derive(Default)]
+struct WorkScan {
+    entries: Option<fs::ReadDir>,
+}
+
+const SOURCE_PROBES_PER_TURN: usize = 32;
+
+impl WorkScan {
+    // Resume after the last probe, including when the caller filled its job
+    // budget mid-directory. Wrap at most once and never claim a source twice.
+    fn next(
+        &mut self,
+        root: &Path,
+        seen: &mut HashSet<std::ffi::OsString>,
+    ) -> Result<Option<fs::DirEntry>> {
+        if seen.len() >= SOURCE_PROBES_PER_TURN {
+            return Ok(None);
+        }
+        let continuing = self.entries.is_some();
+        if !continuing {
+            self.entries = Some(fs::read_dir(root.join("sources"))?);
+        }
+        let mut entry = self.entries.as_mut().unwrap().next().transpose()?;
+        if continuing && entry.is_none() {
+            self.entries = Some(fs::read_dir(root.join("sources"))?);
+            entry = self.entries.as_mut().unwrap().next().transpose()?;
+        }
+        if entry.as_ref().is_none_or(|e| !seen.insert(e.file_name())) {
+            self.entries = None;
+            return Ok(None);
+        }
+        Ok(entry)
+    }
 }
 
 impl Application {
@@ -1151,9 +1200,15 @@ impl Application {
             fail_after_publication_files: None,
             source_recovery_failpoint: None,
             meaning_search: None,
+            watch_embedding: WatchEmbedding::Inline,
             meaning_search_status: "Startup recovery is pending.".into(),
             watch_readers: HashMap::new(),
             watch_cursor: 0,
+            continuing_watch_cursor: 0,
+            recent_revision: None,
+            semantic_scan: WorkScan::default(),
+            visual_scan: WorkScan::default(),
+            audio_scan: WorkScan::default(),
             _lock: CollectionLock(lock),
         };
         if !pending {
@@ -2295,6 +2350,7 @@ impl Application {
             existing.info.provider_availability = None;
             self.write_source_page(&mut existing)?;
             self.index_page(&existing.info)?;
+            self.recent_revision = Some(source_id.clone());
             return self.open_source(&source_id);
         }
         let web_result = if method == AcquisitionMethod::Url && format == "html" {
@@ -2686,9 +2742,18 @@ impl Application {
             body,
             knowledge_pages: Vec::new(),
         };
-        self.index_acquisition(&page.info.acquisitions[0], &page.info.source_id)?;
-        self.index_version(&page.info.source_id, &digest, &page.info.format)?;
-        self.index_page(&page.info)?;
+        let fresh = !initial_structured_published
+            && is_text_format(&page.info.format)
+            && !self.index.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sources WHERE source_id=?1) OR EXISTS(SELECT 1 FROM source_versions WHERE source_id=?1)",
+                [&page.info.source_id], |row| row.get::<_,bool>(0))?;
+        if fresh {
+            self.index_fresh_source(&page.info)?;
+        } else {
+            self.index_acquisition(&page.info.acquisitions[0], &page.info.source_id)?;
+            self.index_version(&page.info.source_id, &digest, &page.info.format)?;
+            self.index_page(&page.info)?;
+        }
         Ok(page)
     }
 
@@ -2748,25 +2813,70 @@ impl Application {
     pub fn open_knowledge_page(&self, page_id: &str) -> Result<KnowledgePage> {
         self.require_integrity_recovered()?;
         recover_publications(&self.root)?;
-        if !page_id.starts_with("page-")
-            || !page_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        {
+        if !valid_knowledge_id(page_id) {
             return Err(GardenError::Invalid(
                 "Invalid knowledge page identity.".into(),
             ));
         }
+        if trusted_pages::active(&self.root)? {
+            if let Some(path) = self.indexed_reader_path(page_id)? {
+                let page = read_knowledge_page(&path)?;
+                if page.page_id == page_id {
+                    return Ok(page);
+                }
+            }
+        }
         let path = self.knowledge_path(page_id)?;
-        read_knowledge_page(&path)
+        let page = read_knowledge_page(&path)?;
+        if page.page_id != page_id {
+            return Err(GardenError::Invalid(
+                "Knowledge identity changed during opening.".into(),
+            ));
+        }
+        Ok(page)
     }
 
-    fn all_knowledge_candidates(&self) -> Result<Vec<PathBuf>> {
+    // Only for reading after cutover. The index contains unique identities,
+    // and the reader still verifies the trusted record, digest and header.
+    // Never use this shortcut to decide where a publication can write.
+    fn indexed_reader_path(&self, page_id: &str) -> Result<Option<PathBuf>> {
+        if !valid_knowledge_id(page_id) {
+            return Ok(None);
+        }
+        let indexed: bool = self.index.query_row(
+            "SELECT EXISTS(SELECT 1 FROM knowledge_pages WHERE page_id=?1)",
+            [page_id],
+            |row| row.get(0),
+        )?;
+        let relative = Path::new("pages").join(format!("{page_id}.md"));
+        Ok(
+            (indexed && trusted_pages::has_record(&self.root, &relative))
+                .then(|| self.root.join(relative)),
+        )
+    }
+
+    fn reader_locations(&self, wanted: &HashSet<&str>) -> Result<HashMap<String, Option<PathBuf>>> {
+        if wanted.is_empty() || !trusted_pages::active(&self.root)? {
+            return self.matching_knowledge_paths(wanted);
+        }
+        let mut locations = HashMap::new();
+        for &id in wanted {
+            let Some(path) = self.indexed_reader_path(id)? else {
+                return self.matching_knowledge_paths(wanted);
+            };
+            locations.insert(id.to_owned(), Some(path));
+        }
+        Ok(locations)
+    }
+
+    fn visit_knowledge_candidates(
+        &self,
+        mut visit: impl FnMut(PathBuf) -> Result<()>,
+    ) -> Result<()> {
         if trusted_pages::active(&self.root)? {
-            return trusted_pages::knowledge_paths(&self.root);
+            return trusted_pages::visit_knowledge_paths(&self.root, visit);
         }
         let mut directories = vec![self.root.join("pages")];
-        let mut paths = Vec::new();
         while let Some(directory) = directories.pop() {
             if !directory.is_dir() {
                 continue;
@@ -2778,20 +2888,21 @@ impl Application {
                     directories.push(entry.path());
                 } else if kind.is_file() && entry.path().extension().is_some_and(|ext| ext == "md")
                 {
-                    paths.push(entry.path());
+                    visit(entry.path())?;
                 }
             }
         }
-        Ok(paths)
+        Ok(())
     }
 
     fn knowledge_paths(&self) -> Result<Vec<PathBuf>> {
         let mut identities = HashMap::<String, Vec<PathBuf>>::new();
-        for path in self.all_knowledge_candidates()? {
+        self.visit_knowledge_candidates(|path| {
             if let Ok(header) = read_knowledge_header(&path) {
                 identities.entry(header.page_id).or_default().push(path);
             }
-        }
+            Ok(())
+        })?;
         let mut paths = identities
             .into_values()
             .filter(|paths| paths.len() == 1)
@@ -2801,26 +2912,60 @@ impl Application {
         Ok(paths)
     }
 
+    fn matching_knowledge_paths(
+        &self,
+        wanted: &HashSet<&str>,
+    ) -> Result<HashMap<String, Option<PathBuf>>> {
+        let mut paths = HashMap::new();
+        if !wanted.is_empty() {
+            self.visit_knowledge_candidates(|path| {
+                let Ok(header) = read_knowledge_header(&path) else {
+                    return Ok(());
+                };
+                if wanted.contains(header.page_id.as_str()) {
+                    paths
+                        .entry(header.page_id)
+                        .and_modify(|existing| *existing = None)
+                        .or_insert(Some(path));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(paths)
+    }
+
+    fn publication_paths(
+        &self,
+        ids: impl Iterator<Item = String>,
+    ) -> Result<HashMap<String, PathBuf>> {
+        let ids = ids.collect::<Vec<_>>();
+        let mut paths = self.matching_knowledge_paths(&ids.iter().map(String::as_str).collect())?;
+        ids.into_iter().map(|id| {
+            let path = match paths.remove(&id) {
+                Some(Some(path)) => path,
+                Some(None) => return Err(GardenError::Invalid(format!(
+                    "Knowledge identity {id} is ambiguous; original files remain preserved."
+                ))),
+                None => {
+                    let canonical = self.root.join("pages").join(format!("{id}.md"));
+                    if canonical.try_exists()? {
+                        return Err(GardenError::Invalid(format!(
+                            "Knowledge identity {id} is malformed or ambiguous; original files remain preserved."
+                        )));
+                    }
+                    canonical
+                }
+            };
+            Ok((id, path))
+        }).collect()
+    }
+
     fn knowledge_path(&self, page_id: &str) -> Result<PathBuf> {
-        for path in self.knowledge_paths()? {
-            if read_knowledge_header(&path)?.page_id == page_id {
-                return Ok(path);
-            }
-        }
-        if self
-            .all_knowledge_candidates()?
-            .iter()
-            .any(|path| read_knowledge_header(path).is_ok_and(|header| header.page_id == page_id))
-        {
-            return Err(GardenError::Invalid(format!(
-                "Knowledge identity {page_id} is ambiguous; original files remain preserved."
-            )));
-        }
-        let canonical = self.root.join("pages").join(format!("{page_id}.md"));
-        if canonical.exists() {
-            return Err(GardenError::Invalid(format!("Knowledge identity {page_id} is malformed or ambiguous; original files remain preserved.")));
-        }
-        Ok(canonical)
+        // Reuse the same ambiguity and malformed-file checks as a batch,
+        // including moved pages, without a second scan for missing IDs.
+        self.publication_paths(std::iter::once(page_id.to_owned()))?
+            .remove(page_id)
+            .ok_or_else(|| GardenError::Invalid("Missing knowledge path.".into()))
     }
 
     /// Cheap freshness check; reads one index row rather than restarting traversal.
@@ -3357,19 +3502,38 @@ impl Application {
         self.require_integrity_recovered()?;
         self.recover_pending_publications()?;
         self.recover_source_removals()?;
-        self.discover_visual_jobs()?;
         let mut due = Vec::new();
-        for entry in fs::read_dir(self.root.join("sources"))? {
-            if due.len() >= max_jobs {
-                break;
-            }
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let Some(mut page) = self.readable_source_entry(&entry) else {
-                continue;
+        let mut seen = HashSet::new();
+        // The worker claims two jobs. Reserve at most one for a recent change,
+        // always leaving capacity for the older directory backlog.
+        let recent = if max_jobs > 1 {
+            self.recent_revision.take()
+        } else {
+            None
+        };
+        let mut priority = recent.as_deref();
+        while due.len() < max_jobs {
+            let mut page = if let Some(id) = priority.take() {
+                let Ok(page) = self.open_source(id) else {
+                    continue;
+                };
+                page
+            } else {
+                let Some(entry) = self.semantic_scan.next(&self.root, &mut seen)? else {
+                    break;
+                };
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let Some(page) = self.readable_source_entry(&entry) else {
+                    continue;
+                };
+                if Some(page.info.source_id.as_str()) == recent.as_deref() {
+                    continue;
+                }
+                page
             };
+            self.discover_visual_jobs(&mut page)?;
             let policy = self.semantic_provider.policy_revision();
             let unsupported_prose = page.info.semantic_error.as_deref().is_some_and(|error| {
                 error.starts_with("No supported event identity or acquired reference was found")
@@ -3851,7 +4015,11 @@ impl Application {
                 version.semantic_policy_revision = self.semantic_provider.policy_revision();
             }
             self.write_source_page(&mut page)?;
-            self.index_page(&page.info)?;
+            if text_chunk.is_some() {
+                self.index_text_chunk_progress(&page.info)?;
+            } else if !initial || !self.index_first_text_projection(&page.info, false)? {
+                self.index_page(&page.info)?;
+            }
             jobs.push(SemanticJob {
                 source_id,
                 source_version_id,
@@ -4644,25 +4812,28 @@ impl Application {
         }
         if self.staged_publication.is_empty() && self.staged_originals.is_empty() {
             self.write_source_page(&mut page)?;
+            // A provider outage changes the initial lease and retry deadline
+            // only. Keep unrelated pages searchable while this source waits.
+            if initial
+                && page.info.current_version_id.is_none()
+                && matches!(page.info.semantic_state.as_str(), "pending" | "failed")
+                && self.index_first_text_projection(&page.info, false)?
+            {
+                return Ok(());
+            }
         } else {
             let markdown = serialize_page(&page.info, &page.body)?;
             self.staged_publication
                 .push((self.page_path(&page.info.source_id)?, markdown.into_bytes()));
-            let sources_root = self.root.join("sources");
-            let changed_source_ids = self
-                .staged_publication
-                .iter()
-                .filter_map(|(path, _)| {
-                    if path.file_name()?.to_str()? != "index.md" || !path.starts_with(&sources_root)
-                    {
-                        return None;
-                    }
-                    path.parent()?
-                        .file_name()?
-                        .to_str()
-                        .map(|digest| format!("source-{digest}"))
-                })
-                .collect::<std::collections::HashSet<_>>();
+            // A first publication can add its own pages without retracting
+            // anything. Any shared, moved or replaced record needs reconciliation.
+            let first_publication = initial
+                && self.staged_publication.len() == page.info.knowledge_pages.len() + 1
+                && self.staged_publication.iter().all(|(path, _)| {
+                    path == &source_path
+                        || (path.parent() == Some(self.root.join("pages").as_path())
+                            && !path.exists())
+                });
             let files = std::mem::take(&mut self.staged_publication);
             let fail_after = self.fail_after_publication_files.take();
             let bases = self
@@ -4672,12 +4843,11 @@ impl Application {
                 .unwrap_or_default();
             let originals = std::mem::take(&mut self.staged_originals);
             commit_publication_with_originals(&self.root, files, originals, &bases, fail_after)?;
-            for source_id in changed_source_ids {
-                let indexed = read_page(&self.page_path(&source_id)?)?;
-                self.index_page(&indexed.info)?;
+            if first_publication && self.index_first_text_projection(&page.info, true)? {
+                return Ok(());
             }
         }
-        self.publication_bases.borrow_mut().take();
+        // A full reconciliation covers every changed source in this commit.
         self.index_page(&page.info)?;
         Ok(())
     }
@@ -5000,8 +5170,8 @@ impl Application {
         self.recover_pending_publications()?;
         let now = now_millis()? as u64;
         let mut candidate = None;
-        for entry in fs::read_dir(self.root.join("sources"))? {
-            let entry = entry?;
+        let mut seen = HashSet::new();
+        while let Some(entry) = self.audio_scan.next(&self.root, &mut seen)? {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
@@ -5895,13 +6065,14 @@ impl Application {
             .iter()
             .map(|(_, page, _)| (page.page_id.clone(), page.title.clone()))
             .collect::<std::collections::HashMap<_, _>>();
+        let destinations = self.publication_paths(contents.keys().cloned())?;
         for (page_id, markdown) in &mut contents {
-            let path = self.knowledge_path(page_id)?;
+            let path = &destinations[page_id];
             let mut header = parse_knowledge_header(markdown)?;
             if path.exists() {
-                let mut old = read_knowledge_header(&path)?;
+                let mut old = read_knowledge_header(path)?;
                 ensure_legacy_supports(&mut old);
-                self.capture_manual_fact_corrections(&mut old, &path)?;
+                self.capture_manual_fact_corrections(&mut old, path)?;
                 let replaced_sources = self.replacement_sources(&old, source)?;
                 foreign_replacement_sources.extend(
                     replaced_sources
@@ -5924,7 +6095,16 @@ impl Application {
                 header.owner_metadata = old.owner_metadata;
                 header.external_edit_status = old.external_edit_status;
             }
-            *markdown = self.render_knowledge_page(header, &draft_labels)?;
+            let needs_labels = header.relationships.iter().any(|rel| {
+                !draft_labels.contains_key(&rel.from_page_id)
+                    || !draft_labels.contains_key(&rel.to_page_id)
+            });
+            let labels = if needs_labels {
+                self.knowledge_page_labels()?
+            } else {
+                HashMap::new()
+            };
+            *markdown = self.render_knowledge_page_at(header, &draft_labels, &labels, path)?;
         }
         // A replacement can remove an old source's relationship to a scoped
         // person page that is not itself in the incoming draft. Reconcile those
@@ -6017,9 +6197,19 @@ impl Application {
             self.staged_publication
                 .push((path, replaced_source.markdown.into_bytes()));
         }
+        // Revalidate moves during rendering once for the entire publication.
+        let mut final_paths = self.publication_paths(contents.keys().cloned())?;
         for (page_id, markdown) in contents {
-            self.staged_publication
-                .push((self.knowledge_path(&page_id)?, markdown.into_bytes()));
+            let path = final_paths.remove(&page_id).expect("validated destination");
+            if destinations
+                .get(&page_id)
+                .is_some_and(|prior| *prior != path)
+            {
+                return Err(GardenError::Invalid(
+                    "A page moved during publication; retry reconciliation.".into(),
+                ));
+            }
+            self.staged_publication.push((path, markdown.into_bytes()));
         }
         for tag in &draft.tags {
             let _ = page_for(&tag.subject)?;
@@ -6656,6 +6846,12 @@ impl Application {
         &self,
         supports: &'a [SupportRecord],
     ) -> Result<Option<&'a SupportRecord>> {
+        if let [only] = supports {
+            if !only.source_id.is_empty() {
+                self.source_dir(&only.source_id)?;
+            }
+            return Ok(Some(only));
+        }
         let mut ranked = supports
             .iter()
             .map(|support| {
@@ -7003,11 +7199,50 @@ impl Application {
         additional_labels: &std::collections::HashMap<String, String>,
         labels: &std::collections::HashMap<String, String>,
     ) -> Result<String> {
-        let mut body = format!("# {}\n\n## Facts\n", escape_heading(&header.title));
+        let path = self.knowledge_path(&header.page_id)?;
+        self.render_knowledge_page_at(header, additional_labels, labels, &path)
+    }
+
+    fn render_knowledge_page_at(
+        &self,
+        header: KnowledgePageHeader,
+        additional_labels: &HashMap<String, String>,
+        labels: &HashMap<String, String>,
+        path: &Path,
+    ) -> Result<String> {
+        // Facts on a page often share one supporting original. Resolve that
+        // version once per render, never across edits or publication attempts.
+        let mut links = HashMap::new();
+        let mut link_for = |support: &SupportRecord| -> Result<(String, String)> {
+            let key = (support.source_id.clone(), support.source_version_id.clone());
+            if let Some(pair) = links.get(&key) {
+                return Ok(Clone::clone(pair));
+            }
+            let pair = self.support_links(support)?;
+            links.insert(key, pair.clone());
+            Ok(pair)
+        };
+        let mut body = format!("# {}\n", escape_heading(&header.title));
+        // A mention can form its own page without a fact or relationship
+        // to supply the usual supporting links. No version is asserted here.
+        if header.facts.is_empty()
+            && header.relationships.is_empty()
+            && trusted_pages::active(&self.root)?
+            && self
+                .page_path(&header.source_id)
+                .is_ok_and(|path| path.is_file())
+        {
+            if let Some(short_id) = header.source_id.strip_prefix("source-") {
+                body.push_str(&format!(
+                    "\n[Source page](../sources/{short_id}/index.md)\n"
+                ));
+            }
+        }
+        body.push_str("\n## Facts\n");
         for fact in &header.facts {
             let support = self.latest_support(&fact.supports)?;
             let (source_link, original_link) = support
-                .map(|support| self.support_links(support))
+                .map(&mut link_for)
                 .transpose()?
                 .unwrap_or_else(|| ("unavailable".into(), "unavailable".into()));
             let evidence = support
@@ -7091,7 +7326,7 @@ impl Application {
         for rel in &header.relationships {
             let support = self.latest_support(&rel.supports)?;
             let (source_link, original_link) = support
-                .map(|support| self.support_links(support))
+                .map(&mut link_for)
                 .transpose()?
                 .unwrap_or_else(|| ("unavailable".into(), "unavailable".into()));
             let evidence = support
@@ -7168,7 +7403,6 @@ impl Application {
             }
         }
         let canonical = format!("pages/{}.md", header.page_id);
-        let path = self.knowledge_path(&header.page_id)?;
         let actual = path.strip_prefix(&self.root).unwrap().to_string_lossy();
         body = reconciliation::rebase_links(&canonical, &actual, &body);
         let yaml = serde_yaml_ng::to_string(&header)?;
@@ -8135,7 +8369,13 @@ impl Application {
     }
 
     pub fn original_path(&self, source_id: &str) -> Result<PathBuf> {
-        let page = self.open_source(source_id)?;
+        self.original_path_for_page(&self.open_source(source_id)?)
+    }
+
+    // Use the same validated page for both the original link and its digest.
+    // Reopening it here would decode the entire source header for each match.
+    fn original_path_for_page(&self, page: &SourcePage) -> Result<PathBuf> {
+        let source_id = &page.info.source_id;
         let asset = &page.info.asset;
         if !asset.starts_with("original") || Path::new(asset).components().count() != 1 {
             return Err(GardenError::Invalid(
@@ -8639,7 +8879,11 @@ impl Application {
                 where_parts.push("0 = 1".into());
             } else {
                 let placeholders = vec!["?"; meaning_ranked.len()].join(", ");
-                where_parts.push(format!("page_search.page_id IN ({placeholders})"));
+                // FTS5 can seek by rowid. Filtering its unindexed page_id
+                // column instead would read every page for a bounded result.
+                where_parts.push(format!(
+                    "page_search.rowid IN (SELECT fts_rowid FROM search_rowids WHERE page_id IN ({placeholders}))"
+                ));
                 values.extend(
                     meaning_ranked
                         .iter()
@@ -8747,19 +8991,15 @@ impl Application {
                 processing_status,
                 match_location,
             ) = row?;
-            let tags = self.page_tags(&page_id)?;
             let match_location = match_location
                 .map(|value| serde_json::from_str(&value))
                 .transpose()
-                .map_err(|error| GardenError::Invalid(error.to_string()))?
-                .or(self.find_match_location(
-                    &page_type,
-                    &page_id,
-                    &source_id,
-                    query,
-                    &normalized_tags,
-                )?);
+                .map_err(|error| GardenError::Invalid(error.to_string()))?;
             let meaning_score = meaning_scores.get(&page_id).copied();
+            // A stale row mapping must never substitute an unrelated page.
+            if meaning_mode && meaning_score.is_none() {
+                continue;
+            }
             pages.push(PageResult {
                 page_id,
                 source_id: source_id.clone(),
@@ -8767,7 +9007,7 @@ impl Application {
                 title: title.clone(),
                 kind,
                 excerpt: excerpt.trim().to_owned(),
-                tags,
+                tags: Vec::new(),
                 format,
                 event_date: event_date.clone(),
                 extraction: parse_extraction(&extraction)?,
@@ -8810,6 +9050,28 @@ impl Application {
         } else {
             None
         };
+        // Resolve only the visible page after ranking and pagination. One pass
+        // detects moved and duplicate identities for every missing locator.
+        let mut locations = HashMap::new();
+        if !query.is_empty() || !normalized_tags.is_empty() {
+            let wanted: HashSet<_> = pages
+                .iter()
+                .filter(|page| page.page_type != "source" && page.match_location.is_none())
+                .map(|page| page.page_id.as_str())
+                .collect();
+            locations = self.reader_locations(&wanted).unwrap_or_default();
+        }
+        for page in &mut pages {
+            page.tags = self.page_tags(&page.page_id)?;
+            if page.match_location.is_none() {
+                page.match_location = self.find_match_location(
+                    page,
+                    locations.get(&page.page_id).and_then(Option::as_deref),
+                    query,
+                    &normalized_tags,
+                )?;
+            }
+        }
         let available_tags = {
             let mut statement = self
                 .index
@@ -8817,9 +9079,17 @@ impl Application {
             let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
+        // Seek from one distinct format to the next using the covering
+        // index. DISTINCT would still walk every page on every keystroke.
         let available_formats = {
             let mut statement = self.index.prepare(
-                "SELECT DISTINCT format FROM page_search WHERE format != '' ORDER BY format",
+                "WITH RECURSIVE formats(value) AS (
+                    SELECT MIN(format) FROM query_page_metadata WHERE format > ''
+                    UNION ALL
+                    SELECT (SELECT MIN(format) FROM query_page_metadata WHERE format > value)
+                    FROM formats WHERE value IS NOT NULL
+                )
+                SELECT value FROM formats WHERE value IS NOT NULL ORDER BY value",
             )?;
             let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -8848,9 +9118,8 @@ impl Application {
 
     fn find_match_location(
         &self,
-        page_type: &str,
-        page_id: &str,
-        source_id: &str,
+        page: &PageResult,
+        knowledge_path: Option<&Path>,
         query: &str,
         tags: &[String],
     ) -> Result<Option<SearchMatchLocation>> {
@@ -8866,10 +9135,14 @@ impl Application {
         if terms.is_empty() {
             return Ok(None);
         }
-        if page_type == "source" {
-            let source = read_page(&self.page_path(source_id)?)?;
+        if page.page_type == "source" {
+            let source_id = &page.source_id;
+            let source = self.open_source(source_id)?;
             let bytes = self
-                .verified_original_bytes(&self.original_path(source_id)?, &source.info.sha256)
+                .verified_original_bytes(
+                    &self.original_path_for_page(&source)?,
+                    &source.info.sha256,
+                )
                 .unwrap_or_default();
             if let Ok(text) = String::from_utf8(bytes) {
                 if let Some((start, end)) = find_text_match(&text, &terms) {
@@ -8897,17 +9170,16 @@ impl Application {
             }
             return Ok(None);
         }
-        let path = match self.knowledge_path(page_id) {
-            Ok(path) => path,
-            Err(_) => return Ok(None),
+        let Some(path) = knowledge_path else {
+            return Ok(None);
         };
-        let markdown = match read_bounded_text(&path, MAX_PAGE_BYTES) {
+        let markdown = match read_bounded_text(path, MAX_PAGE_BYTES) {
             Ok(markdown) => markdown,
             Err(_) => return Ok(None),
         };
         let header = match parse_knowledge_header(&markdown) {
-            Ok(header) => header,
-            Err(_) => return Ok(None),
+            Ok(header) if header.page_id == page.page_id => header,
+            _ => return Ok(None),
         };
         for fact in &header.facts {
             if contains_all_terms(
@@ -8975,7 +9247,7 @@ impl Application {
         self.capture_external_knowledge_edits()?;
         // Resolve identities once per generation instead of rescanning every page
         // for each source. Keep the lookup in SQLite so it remains disposable.
-        let knowledge_paths = self.knowledge_paths()?;
+        let knowledge_paths = index_stage::PageInventory::scan(self)?;
         let staged_generation = self.prepare_page_lookup_stage(&knowledge_paths)?;
         let staged_source_versions = self.prepare_source_version_stage()?;
         #[cfg(test)]
@@ -8999,7 +9271,8 @@ impl Application {
                 ));
             }
         } else {
-            for path in &knowledge_paths {
+            for path in knowledge_paths.iter() {
+                let path = &path?;
                 if let Some(path_text) = path.to_str() {
                     let header = read_knowledge_header(path)?;
                     transaction.execute(
@@ -9013,6 +9286,7 @@ impl Application {
         }
         transaction.execute("DELETE FROM sources", [])?;
         transaction.execute("DELETE FROM page_search", [])?;
+        transaction.execute("DELETE FROM search_rowids", [])?;
         transaction.execute("DELETE FROM query_page_metadata", [])?;
         transaction.execute("DELETE FROM page_tags", [])?;
         transaction.execute("DELETE FROM source_origins", [])?;
@@ -9115,7 +9389,8 @@ impl Application {
         transaction.execute("DELETE FROM collection_source_pages WHERE NOT EXISTS (SELECT 1 FROM sources WHERE sources.source_id=collection_source_pages.source_id)",[])?;
         let pages_dir = self.root.join("pages");
         if pages_dir.is_dir() {
-            for path in &knowledge_paths {
+            for path in knowledge_paths.iter() {
+                let path = &path?;
                 if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
                     continue;
                 }
@@ -9146,68 +9421,192 @@ impl Application {
                         }],
                     )?;
                 }
-                let reasoning = header.kind == "reasoning_event"
-                    || header
-                        .facts
-                        .iter()
-                        .any(|f| f.property == "message_intent" && f.value == "recorded_decision");
-                if header.kind == "event" || reasoning {
-                    let mut entry = self.event_timeline_entry(&header);
-                    if entry
-                        .support
-                        .as_ref()
-                        .is_some_and(|support| self.open_source(&support.source_id).is_err())
-                    {
-                        entry.support = None;
-                    }
-                    let meaning = if reasoning {
-                        "reasoning_event"
-                    } else {
-                        "source_event"
-                    };
-                    transaction.execute("INSERT INTO timeline_entries(entry_id,date_meaning,date_start,date_end,entry) VALUES (?1,?2,?3,?4,?5)",params![entry.entry_id,meaning,entry.date_start,entry.date_end,serde_json::to_string(&entry)?])?;
-                }
-                transaction.execute(
-                    "INSERT OR REPLACE INTO knowledge_pages(page_id, title, kind) VALUES (?1, ?2, ?3)",
-                    params![header.page_id, header.title, header.kind],
-                )?;
-                for relationship in &header.relationships {
-                    let mut relationship = relationship.clone();
-                    if relationship.supports.is_empty() {
-                        relationship.supports.push(SupportRecord {
-                            source_id: header.source_id.clone(),
-                            source_version_id: "legacy".into(),
-                            value: relationship.kind.clone(),
-                            qualifier: relationship.qualifier.clone(),
-                            origin: relationship.origin.clone(),
-                            evidence: relationship.evidence.clone(),
-                        });
-                    }
-                    relationship.supports.sort_by(|left, right| {
-                        (
-                            &left.source_id,
-                            &left.source_version_id,
-                            &left.value,
-                            left.evidence.byte_start,
-                            left.evidence.byte_end,
-                        )
-                            .cmp(&(
-                                &right.source_id,
-                                &right.source_version_id,
-                                &right.value,
-                                right.evidence.byte_start,
-                                right.evidence.byte_end,
-                            ))
-                    });
-                    let serialized = serde_json::to_string(&relationship)?;
-                    transaction.execute(
+                self.index_knowledge_header(&transaction, &header)?;
+            }
+        }
+        self.refresh_revisions(&transaction)?;
+        transaction.execute_batch("DROP TABLE rebuild_page_paths;")?;
+        #[cfg(test)]
+        if let Some(hook) = self.before_source_index_commit.take() {
+            hook();
+        }
+        if let Some(stage) = &staged_source_versions {
+            if !self.source_stage_inputs_match(stage)? {
+                return Err(GardenError::Invalid(
+                    "Source versions changed before index publication; retry reconciliation."
+                        .into(),
+                ));
+            }
+        }
+        transaction.commit()?;
+        self.sync_meaning(None);
+        Ok(())
+    }
+
+    fn index_knowledge_header(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        header: &KnowledgePageHeader,
+    ) -> Result<()> {
+        let reasoning = header.kind == "reasoning_event"
+            || header
+                .facts
+                .iter()
+                .any(|f| f.property == "message_intent" && f.value == "recorded_decision");
+        if header.kind == "event" || reasoning {
+            let mut entry = self.event_timeline_entry(header);
+            if entry
+                .support
+                .as_ref()
+                .is_some_and(|support| self.open_source(&support.source_id).is_err())
+            {
+                entry.support = None;
+            }
+            let meaning = if reasoning {
+                "reasoning_event"
+            } else {
+                "source_event"
+            };
+            transaction.execute("INSERT INTO timeline_entries(entry_id,date_meaning,date_start,date_end,entry) VALUES (?1,?2,?3,?4,?5)",params![entry.entry_id,meaning,entry.date_start,entry.date_end,serde_json::to_string(&entry)?])?;
+        }
+        transaction.execute(
+            "INSERT OR REPLACE INTO knowledge_pages(page_id, title, kind) VALUES (?1, ?2, ?3)",
+            params![header.page_id, header.title, header.kind],
+        )?;
+        for relationship in &header.relationships {
+            let mut relationship = relationship.clone();
+            if relationship.supports.is_empty() {
+                relationship.supports.push(SupportRecord {
+                    source_id: header.source_id.clone(),
+                    source_version_id: "legacy".into(),
+                    value: relationship.kind.clone(),
+                    qualifier: relationship.qualifier.clone(),
+                    origin: relationship.origin.clone(),
+                    evidence: relationship.evidence.clone(),
+                });
+            }
+            relationship.supports.sort_by(|left, right| {
+                (
+                    &left.source_id,
+                    &left.source_version_id,
+                    &left.value,
+                    left.evidence.byte_start,
+                    left.evidence.byte_end,
+                )
+                    .cmp(&(
+                        &right.source_id,
+                        &right.source_version_id,
+                        &right.value,
+                        right.evidence.byte_start,
+                        right.evidence.byte_end,
+                    ))
+            });
+            let serialized = serde_json::to_string(&relationship)?;
+            transaction.execute(
                         "INSERT INTO relationship_edges(relationship_id, from_page_id, to_page_id, relationship_json) VALUES (?1, ?2, ?3, ?4)
                          ON CONFLICT(relationship_id) DO UPDATE SET relationship_json=MIN(relationship_edges.relationship_json, excluded.relationship_json)",
                         params![relationship.relationship_id, relationship.from_page_id, relationship.to_page_id, serialized],
                     )?;
-                }
-            }
         }
+        Ok(())
+    }
+
+    // Only an unshared, single-version text source can use this path.
+    // A lease changes status but leaves embedding inputs unchanged. A first
+    // publication also adds pages, tags, dates and relationship evidence.
+    fn index_first_text_projection(&mut self, info: &SourceInfo, publishing: bool) -> Result<bool> {
+        if !is_text_format(&info.format)
+            || info.extraction != ExtractionState::TextPreserved
+            || info.versions_seen.len() != 1
+            || (!publishing && !info.knowledge_pages.is_empty())
+            || self.migration_import
+        {
+            return Ok(false);
+        }
+        let transaction = self.index.unchecked_transaction()?;
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sources WHERE source_id=?1 AND summary=?2)
+             AND EXISTS(SELECT 1 FROM query_page_metadata WHERE page_id=?3 AND source_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM collection_source_pages WHERE source_id=?1)",
+            params![info.source_id, summary_json(info)?, info.page_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        let mut first_new_row = None;
+        if !publishing {
+            let status = processing_status(info);
+            let changed = transaction.execute(
+                "UPDATE page_search SET processing_status=?1
+                 WHERE rowid=(SELECT fts_rowid FROM search_rowids WHERE page_id=?2)
+                 AND page_id=?2 AND source_id=?3 AND processing_status=?4",
+                params![
+                    status,
+                    info.page_id,
+                    info.source_id,
+                    if status == "processing" {
+                        "pending"
+                    } else {
+                        "processing"
+                    }
+                ],
+            )?;
+            if changed != 1 {
+                return Ok(false);
+            }
+            transaction.execute(
+                "UPDATE query_page_metadata SET processing_status=?1 WHERE page_id=?2",
+                params![status, info.page_id],
+            )?;
+        } else {
+            transaction.execute_batch("CREATE TEMP TABLE rebuild_page_paths(page_id TEXT PRIMARY KEY, path TEXT NOT NULL);")?;
+            for page in &info.knowledge_pages {
+                let path = self.root.join("pages").join(format!("{}.md", page.page_id));
+                let Some(text) = path.to_str() else {
+                    return Ok(false);
+                };
+                if transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM knowledge_pages WHERE page_id=?1)",
+                    [&page.page_id],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    return Ok(false);
+                }
+                let header = read_knowledge_header(&path)?;
+                if header.page_id != page.page_id || header.source_id != info.source_id {
+                    return Ok(false);
+                }
+                transaction.execute(
+                    "INSERT INTO rebuild_page_paths VALUES(?1,?2)",
+                    params![page.page_id, text],
+                )?;
+                self.index_knowledge_header(&transaction, &header)?;
+            }
+            let documents = self.search_documents_for_source(info, &transaction, false)?;
+            if documents.len() != info.knowledge_pages.len() + 1 {
+                return Ok(false);
+            }
+            transaction.execute_batch("DROP TABLE rebuild_page_paths;")?;
+            if transaction.execute(
+                "DELETE FROM page_search WHERE rowid=(SELECT fts_rowid FROM search_rowids WHERE page_id=?1)
+                 AND page_id=?1 AND source_id=?2",
+                params![info.page_id,info.source_id],
+            )? != 1 {
+                return Ok(false);
+            }
+            collection::index_source(&transaction, info)?;
+            first_new_row = write_search_documents(&transaction, &documents)?;
+        }
+        self.refresh_revisions(&transaction)?;
+        transaction.commit()?;
+        if publishing {
+            self.sync_meaning(first_new_row);
+        }
+        Ok(true)
+    }
+
+    fn refresh_revisions(&self, transaction: &rusqlite::Transaction<'_>) -> Result<()> {
         let graph_revision = {
             let mut digest = Sha256::new();
             {
@@ -9354,31 +9753,69 @@ impl Application {
             }
             hex::encode(digest.finalize())
         };
-        collection::index_revision(&transaction, &graph_revision)?;
+        collection::index_revision(transaction, &graph_revision)?;
         transaction.execute(
             "INSERT INTO relationship_graph_meta(singleton, revision) VALUES (1, ?1) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision",
             [graph_revision],
         )?;
-        transaction
-            .execute_batch("DROP TABLE rebuild_page_paths; DROP TABLE rebuild_support_keys;")?;
-        #[cfg(test)]
-        if let Some(hook) = self.before_source_index_commit.take() {
-            hook();
-        }
-        if let Some(stage) = &staged_source_versions {
-            if !self.source_stage_inputs_match(stage)? {
-                return Err(GardenError::Invalid(
-                    "Source versions changed before index publication; retry reconciliation."
-                        .into(),
-                ));
-            }
-        }
-        transaction.commit()?;
+        transaction.execute_batch("DROP TABLE rebuild_support_keys;")?;
+        Ok(())
+    }
+
+    fn sync_meaning(&mut self, first_new_row: Option<i64>) {
+        self.sync_prepared(first_new_row, None)
+    }
+
+    pub(crate) fn finish_watch_embedding(&mut self, prepared: PreparedEmbedding) {
+        self.sync_prepared(Some(prepared.first_row), Some(prepared));
+    }
+
+    fn sync_prepared(&mut self, first_new_row: Option<i64>, prepared: Option<PreparedEmbedding>) {
         if let Some(meaning) = self.meaning_search.as_mut() {
-            match meaning.sync(&self.index) {
+            match meaning.sync_from(&self.index, first_new_row, prepared) {
                 Ok(()) => self.meaning_search_status = "ready".into(),
                 Err(error) => self.meaning_search_status = format!("incomplete_index: {error}"),
             }
+        }
+    }
+
+    // A fresh text bundle has no existing tags, pages or relationships to
+    // retract. Publish just its own rows, preserving the same revision hashes
+    // as cold rebuild. Any prior source or staged extraction uses reconciliation.
+    fn index_fresh_source(&mut self, info: &SourceInfo) -> Result<()> {
+        let transaction = self.index.unchecked_transaction()?;
+        transaction.execute(
+            "INSERT INTO sources(source_id,summary) VALUES(?1,?2)",
+            params![info.source_id, summary_json(info)?],
+        )?;
+        for acquisition in &info.acquisitions {
+            index_acquisition_record(&transaction, acquisition, &info.source_id)?;
+        }
+        for version in &info.versions_seen {
+            transaction.execute(
+                "INSERT INTO source_versions(source_id,source_version_id,format) VALUES (?1,?2,?3)",
+                params![info.source_id, version.source_version_id, version.format],
+            )?;
+        }
+        index_collection_activity(&transaction, info)?;
+        let documents = self.search_documents_for_source(info, &transaction, false)?;
+        let first_new_row = write_search_documents(&transaction, &documents)?;
+        self.refresh_revisions(&transaction)?;
+        transaction.commit()?;
+        if let (WatchEmbedding::Capture, Some(engine), Some(row), [document]) = (
+            &self.watch_embedding,
+            self.meaning_search.as_ref(),
+            first_new_row,
+            documents.as_slice(),
+        ) {
+            let body = format!(
+                "{}\n{}\n{}",
+                document.title, document.kind, document.content
+            );
+            self.watch_embedding = WatchEmbedding::Pending(engine.prepare(row, body));
+            self.meaning_search_status = "indexing".into();
+        } else {
+            self.sync_meaning(first_new_row);
         }
         Ok(())
     }
@@ -9457,9 +9894,17 @@ impl Application {
         lookup: &Connection,
         has_non_utf8_paths: bool,
     ) -> Result<Vec<SearchDocument>> {
-        let source_page = read_page(&self.page_path(&info.source_id)?)?;
+        // A damaged acquisition or unavailable original must still leave the
+        // durable page searchable. Only a validated source can supply bytes.
+        let (source_page, original) = match self.open_source(&info.source_id) {
+            Ok(page) => {
+                let original = self.original_path_for_page(&page).ok();
+                (page, original)
+            }
+            Err(_) => (read_page(&self.page_path(&info.source_id)?)?, None),
+        };
         let mut knowledge = Vec::new();
-        let status = if self.original_path(&info.source_id).is_err() {
+        let status = if original.is_none() {
             "source_unavailable".into()
         } else {
             processing_status(&source_page.info)
@@ -9520,8 +9965,7 @@ impl Application {
         let source_text = if current_version_is_unavailable {
             String::new()
         } else if source_page.info.extraction == ExtractionState::TextPreserved {
-            self.original_path(&source_page.info.source_id)
-                .ok()
+            original
                 .and_then(|path| {
                     self.verified_original_bytes(&path, &source_page.info.sha256)
                         .ok()
@@ -9981,7 +10425,8 @@ fn normalized_visit_count(value: &str) -> Option<u64> {
 fn write_search_documents(
     transaction: &rusqlite::Transaction<'_>,
     documents: &[SearchDocument],
-) -> Result<()> {
+) -> Result<Option<i64>> {
+    let mut first_row = None;
     for document in documents {
         transaction.execute(
             "INSERT OR REPLACE INTO query_page_metadata(page_id,source_id,page_type,title,kind,event_date,format,processing_status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -10020,6 +10465,14 @@ fn write_search_documents(
                 location,
             ],
         )?;
+        // FTS5 assigns increasing rowids during this single-writer insertion.
+        // Capture the first one before any tag writes change last_insert_rowid.
+        let row_id = transaction.last_insert_rowid();
+        first_row.get_or_insert(row_id);
+        transaction.execute(
+            "INSERT OR REPLACE INTO search_rowids(page_id,fts_rowid) VALUES (?1,?2)",
+            params![document.page_id, row_id],
+        )?;
         for tag in &document.tags {
             for support in &tag.supports {
                 let support_json = serde_json::to_string(support)
@@ -10040,7 +10493,7 @@ fn write_search_documents(
             }
         }
     }
-    Ok(())
+    Ok(first_row)
 }
 
 fn extraction_string(value: ExtractionState) -> String {
@@ -11132,6 +11585,19 @@ fn escape_markdown(value: &str) -> String {
     escaped
 }
 
+enum WatchEmbedding {
+    Inline,
+    Capture,
+    Pending(EmbeddingJob),
+}
+
+fn valid_knowledge_id(page_id: &str) -> bool {
+    page_id.starts_with("page-")
+        && page_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
 fn read_knowledge_page(path: &Path) -> Result<KnowledgePage> {
     let markdown = String::from_utf8(trusted_pages::read_active_or_original(
         path,
@@ -11964,7 +12430,7 @@ fn append_pending_audio_body(info: &SourceInfo, body: &mut String) {
         .strip_prefix("source-")
         .unwrap_or(&info.source_id);
     let original_href = format!(
-        "../sources/{source_short_id}/versions/{}/{asset}",
+        "../../sources/{source_short_id}/versions/{}/{asset}",
         version.source_version_id,
         asset = version.asset
     );
@@ -13056,6 +13522,28 @@ mod page_lookup_stage_tests {
     }
 
     #[test]
+    fn page_lookup_inventory_excludes_both_copies_of_an_ambiguous_identity() {
+        let (_temp, mut app, _) = staged_fixture();
+        let root = app.root.clone();
+        let duplicate = fs::read(root.join("pages/1.md")).unwrap();
+        // Simulate two conflicting trusted records left by an interrupted
+        // migration. Ordinary publication resolves the existing identity.
+        let relative = Path::new("pages/also-1.md");
+        fs::write(root.join(relative), &duplicate).unwrap();
+        trusted_pages::record(&root, relative, &duplicate).unwrap();
+        let inventory = index_stage::PageInventory::scan(&app).unwrap();
+        let paths = inventory.iter().collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(
+            paths,
+            vec![root.join("pages/0.md"), root.join("pages/2.md")]
+        );
+        app.rebuild_index().unwrap();
+        assert!(app.open_knowledge_page("page-stage-1").is_err());
+        assert_eq!(fs::read(root.join("pages/1.md")).unwrap(), duplicate);
+        assert_eq!(fs::read(root.join("pages/also-1.md")).unwrap(), duplicate);
+    }
+
+    #[test]
     fn corrupt_page_lookup_checkpoints_are_rebuilt() {
         for damage in ["negative", "large", "missing", "altered"] {
             let (_temp, mut app, root) = staged_fixture();
@@ -13563,4 +14051,61 @@ mod startup_url_recovery_tests {
             assert_eq!(record.attempts, 1);
         }
     }
+}
+
+#[cfg(test)]
+mod work_scan_tests {
+    use super::*;
+    #[test]
+    fn maintenance_resumes_after_a_full_turn_and_after_a_single_claim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = tmp.path().join("sources");
+        fs::create_dir(&sources).unwrap();
+        for i in 0..SOURCE_PROBES_PER_TURN * 3 {
+            fs::create_dir(sources.join(i.to_string())).unwrap();
+        }
+        let mut scan = WorkScan::default();
+        let mut all = HashSet::new();
+        for budget in [
+            1,
+            SOURCE_PROBES_PER_TURN,
+            SOURCE_PROBES_PER_TURN,
+            SOURCE_PROBES_PER_TURN - 1,
+        ] {
+            let mut seen = HashSet::new();
+            for _ in 0..budget {
+                let entry = scan.next(tmp.path(), &mut seen).unwrap().unwrap();
+                assert!(all.insert(entry.file_name()));
+            }
+            if budget == SOURCE_PROBES_PER_TURN {
+                assert!(scan.next(tmp.path(), &mut seen).unwrap().is_none());
+            }
+        }
+        assert_eq!(all.len(), SOURCE_PROBES_PER_TURN * 3);
+        assert!(scan
+            .next(tmp.path(), &mut HashSet::new())
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn search_lists_distinct_formats_from_current_pages_after_rebuild() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = Application::open(temp.path().join("collection")).unwrap();
+    let formats = |app: &mut Application| {
+        app.search_pages(PageSearchRequest::default())
+            .unwrap()
+            .available_formats
+    };
+    assert!(formats(&mut app).is_empty());
+    for name in ["second.txt", "first.md", "third.txt"] {
+        let file = temp.path().join(name);
+        fs::write(&file, format!("Paddling report in {name}")).unwrap();
+        app.import_source(&file, AcquisitionMethod::Picker).unwrap();
+    }
+    assert_eq!(formats(&mut app), ["md", "txt"]);
+    app.rebuild_index().unwrap();
+    assert_eq!(formats(&mut app), ["md", "txt"]);
 }

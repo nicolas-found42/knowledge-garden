@@ -116,10 +116,16 @@ impl BackgroundControl {
             .startup_pending
     }
     pub fn set_startup_pending(&self, pending: bool) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .startup_pending = pending;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.startup_pending == pending {
+            return;
+        }
+        state.startup_pending = pending;
+        if !pending {
+            state.recovery_detail = None;
+            state.last_issue = None;
+        }
+        drop(state);
         self.publish();
     }
     pub fn reader_visible(&self, visible: bool) {
@@ -141,17 +147,25 @@ impl BackgroundControl {
     pub fn stopping(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).stop
     }
-    fn wait(&self, interval: Duration) -> bool {
+    // A timed continuation can skip idle work. Explicit wakeups always
+    // poll every queue, including folders that just finished a scan.
+    fn wait(&self, interval: Duration, continuing: bool) -> Option<bool> {
+        let interval = if continuing {
+            interval.min(Duration::from_millis(50))
+        } else {
+            interval
+        };
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (mut state, _) = self
             .changed
             .wait_timeout_while(state, interval, |s| !s.wake && !s.stop)
             .unwrap_or_else(|e| e.into_inner());
         if state.stop {
-            return false;
+            return None;
         }
+        let follow_up = continuing && !state.wake;
         state.wake = false;
-        true
+        Some(follow_up)
     }
     fn finished_turn(&self, issue: Option<String>, processed: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -188,7 +202,11 @@ pub fn spawn_worker(
             let mut preverified_enabled = false;
             let mut initial_verifier = None;
             let mut final_verifier = None;
-            while control.wait(interval) {
+            let mut backlog = false;
+            let mut last_poll = std::time::Instant::now();
+            while let Some(follow_up) = control.wait(interval, backlog) {
+                let continuing = follow_up && last_poll.elapsed() < interval;
+                backlog = false;
                 if control.startup_pending() && !startup_coordinated {
                     if startup_root.is_none() {
                         let root = match app.lock() {
@@ -427,7 +445,7 @@ pub fn spawn_worker(
                 let mut issue = None;
                 let mut processed = false;
                 let mut run_local =
-                    |operation: fn(&mut Application) -> crate::application::Result<()>| {
+                    |operation: &mut dyn FnMut(&mut Application) -> crate::application::Result<()>| {
                         if control.stopping() {
                             return;
                         }
@@ -449,13 +467,38 @@ pub fn spawn_worker(
                             }
                         }
                     };
-                run_local(|app| {
-                    app.reconcile_collection(256)?;
-                    Ok(())
-                });
-                run_local(|app| app.reconcile_watched_directories(8));
-                run_local(|app| app.resume_due_url_acquisitions());
-                run_local(|app| app.resume_due_audio_jobs());
+                if !continuing {
+                    run_local(&mut |app| app.reconcile_collection(256).map(|_| ()));
+                }
+                // One watch step can copy, extract and embed a whole source.
+                // Release the collection lock between steps for reader requests.
+                let mut finished = std::collections::HashSet::new();
+                for _ in 0..8 {
+                    let mut more = false;
+                    let mut embedding = None;
+                    run_local(&mut |app| {
+                        (more, backlog, embedding) = app.worker_watch_step(continuing, &mut finished)?;
+                        Ok(())
+                    });
+                    if let Some(job) = embedding {
+                        let mut prepared = Some(job.run());
+                        run_local(&mut |app| {
+                            if let Some(result) = prepared.take() {
+                                app.finish_watch_embedding(result);
+                            }
+                            Ok(())
+                        });
+                    }
+                    if !more {
+                        break;
+                    }
+                    thread::yield_now();
+                }
+                if !continuing {
+                    run_local(&mut |app| app.resume_due_url_acquisitions());
+                    run_local(&mut |app| app.resume_due_audio_jobs());
+                    last_poll = std::time::Instant::now();
+                }
                 let visual = if control.stopping() {
                     None
                 } else {
@@ -510,6 +553,7 @@ pub fn spawn_worker(
                         }
                     }
                 };
+                let full_batch = jobs.len() == 2;
                 for job in jobs {
                     if control.stopping() {
                         break;
@@ -538,6 +582,9 @@ pub fn spawn_worker(
                         }
                     }
                 }
+                // A full successful semantic batch may have more ready work.
+                // Failures keep their own persisted retry deadlines.
+                backlog |= full_batch && issue.is_none();
                 control.finished_turn(issue, processed);
                 drop(work);
             }
@@ -560,7 +607,11 @@ mod startup_status_tests {
         let guard = control.enter();
         assert_eq!(control.status().phase, "recovering");
         assert!(control.startup_pending());
+        control.recovery_progress("Retrying recovery");
+        control.finished_turn(Some("Interrupted startup".into()), false);
         control.set_startup_pending(false);
+        assert_eq!(control.status().recovery_detail, None);
+        assert_eq!(control.status().last_issue, None);
         assert_eq!(control.status().phase, "working");
         drop(guard);
         assert_eq!(control.status().phase, "waiting");

@@ -102,6 +102,15 @@ fn cursor_rebuilds_from_records_after_interrupted_commit_and_corruption() {
     commit(&job, &first, 200).unwrap();
     let mut store = ChunkStore::open(&job, "v", "g", 200).unwrap();
     assert_eq!(store.offset(), 100);
+    use std::os::unix::fs::MetadataExt;
+    let cursor = job.join("cursor.json");
+    let original = std::fs::File::open(&cursor).unwrap();
+    assert_eq!(ChunkStore::open(&job, "v", "g", 200).unwrap().offset(), 100);
+    assert_eq!(
+        original.metadata().unwrap().ino(),
+        std::fs::metadata(&cursor).unwrap().ino(),
+        "a verified unchanged cursor must not be replaced on reopen"
+    );
     let second = StagedChunk {
         start: 100,
         end: 200,

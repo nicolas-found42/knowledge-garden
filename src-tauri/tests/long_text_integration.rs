@@ -333,9 +333,20 @@ fn complete_long_replacement_publishes_atomically_and_preserves_the_prior_origin
     fs::write(&input, &second).unwrap();
     app.import_source(&input, AcquisitionMethod::Picker)
         .unwrap();
+    let audit = rusqlite::Connection::open(root.join(".derived/lookup.sqlite")).unwrap();
+    audit
+        .execute_batch(
+            "CREATE TRIGGER no_chunk_rebuild BEFORE DELETE ON sources BEGIN
+            SELECT RAISE(ABORT, 'partial replacement rebuilt published indexes');
+         END;",
+        )
+        .unwrap();
     for _ in 0..4 {
         app.resume_due_semantic_jobs().unwrap();
     }
+    audit
+        .execute_batch("DROP TRIGGER no_chunk_rebuild")
+        .unwrap();
     assert!(app
         .open_knowledge_page(&page_id)
         .unwrap()

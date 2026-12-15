@@ -3,6 +3,8 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
+  statSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -10,7 +12,8 @@ import {
   copyFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
+import { marked } from "marked";
 import { afterEach, beforeAll, expect, it } from "vitest";
 import { screen, waitFor } from "@testing-library/dom";
 import userEvent from "@testing-library/user-event";
@@ -958,3 +961,87 @@ it("browses a native collection group, reads its source and restores the canvas 
       .getAttribute("aria-pressed"),
   ).toBe("true");
 });
+
+it("resolves ordinary vault links and media without launching an editor", () => {
+  workspace = mkdtempSync(join(tmpdir(), "knowledge-garden-markdown-"));
+  const collection = join(workspace, "collection");
+  const trip = join(workspace, "Trip.txt");
+  writeFileSync(
+    trip,
+    "Maya observed V17. V17 occurred at Riverside. Riverside is self-linked. Riverside Park. 2024-05-17.",
+  );
+  function run(...args: string[]) {
+    execFileSync(driver, [collection, ...args], {
+      timeout: 30_000,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+  }
+  run("path-recorded-import", trip);
+  const originals = [trip];
+  for (const fixture of [
+    "pdf/source/text-report.pdf",
+    "office/source/field-visit.docx",
+    "photos/river-no-date.png",
+    "heldout-spoken-acts.wav",
+    "video/river-title-card-silent.mp4",
+  ]) {
+    const path = join(process.cwd(), "src-tauri/tests/fixtures", fixture);
+    run("import", path, "picker");
+    originals.push(path);
+  }
+  const pages = join(collection, "pages");
+  const sources = join(collection, "sources");
+  const knowledge = readdirSync(pages)
+    .filter((name) => name.endsWith(".md"))
+    .map((name) => join(pages, name));
+  const indexes = readdirSync(sources).map((name) =>
+    join(sources, name, "index.md"),
+  );
+  expect(knowledge.length).toBeGreaterThan(1);
+  expect(indexes).toHaveLength(originals.length);
+  const linked = new Set<string>();
+  const backlinks = new Map<string, Set<string>>();
+  const titles = new Map<string, string>();
+  for (const file of [...knowledge, ...indexes]) {
+    const markdown = readFileSync(file, "utf8");
+    const boundary = markdown.indexOf("\n---\n");
+    expect(boundary).toBeGreaterThan(0);
+    const properties = markdown.slice(0, boundary);
+    expect(properties).toMatch(/^page_id: .+/m);
+    expect(properties).toMatch(/^source_id: source-[a-f0-9]{64}$/m);
+    const title = properties.match(/^title: (.+)$/m)?.[1];
+    expect(title).toBeTruthy();
+    titles.set(file, title!);
+    marked.walkTokens(marked.lexer(markdown.slice(boundary + 5)), (token) => {
+      if (token.type !== "link" && token.type !== "image") return;
+      const path = decodeURIComponent(token.href.split(/[?#]/)[0]);
+      if (!path) return;
+      const target = resolve(dirname(file), path);
+      expect(target.startsWith(collection + sep)).toBe(true);
+      expect(statSync(target).isFile()).toBe(true);
+      linked.add(target);
+      const refs = backlinks.get(target) ?? new Set<string>();
+      refs.add(file);
+      backlinks.set(target, refs);
+    });
+  }
+  const tripIndex = indexes.find((index) => titles.get(index) === "Trip")!;
+  expect(tripIndex).toBeTruthy();
+  expect(knowledge.map((page) => titles.get(page)).sort()).toEqual([
+    "Maya",
+    "Riverside",
+    "Riverside Park",
+    "V17",
+  ]);
+  for (const page of knowledge) {
+    expect(backlinks.get(page)?.has(tripIndex)).toBe(true);
+    expect(backlinks.get(tripIndex)?.has(page), titles.get(page)).toBe(true);
+  }
+  const assets = [...linked]
+    .filter((file) => !file.endsWith(".md"))
+    .map((file) => readFileSync(file));
+  for (const path of originals) {
+    const bytes = readFileSync(path);
+    expect(assets.some((asset) => asset.equals(bytes))).toBe(true);
+  }
+}, 180_000);

@@ -246,3 +246,173 @@ fn organization_updates_only_changed_source_memberships_and_rebuilds_without_rew
         .unwrap();
     assert!(affected > 0);
 }
+
+#[test]
+fn incremental_text_import_matches_cold_group_graph_and_search_revisions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("collection");
+    let mut app = Application::open(&root).unwrap();
+    let query = || knowledge_garden::application::PageSearchRequest {
+        query: "violet".into(),
+        ..Default::default()
+    };
+    for n in 0..5 {
+        let file = temp.path().join(format!("garden-{n}.txt"));
+        fs::write(&file, format!("A violet at station {n}")).unwrap();
+        app.import_source(&file, AcquisitionMethod::Picker).unwrap();
+    }
+    let before = app.collection_groups(Default::default()).unwrap();
+    let graph = app.path_graph_revision().unwrap();
+    let pages = app.search_pages(query()).unwrap().pages;
+    assert_eq!(pages.len(), 5);
+    drop(app);
+    fs::remove_dir_all(root.join(".derived")).unwrap();
+    let mut app = Application::open(&root).unwrap();
+    assert_eq!(graph, app.path_graph_revision().unwrap());
+    assert_eq!(
+        before.revision,
+        app.collection_groups(Default::default()).unwrap().revision
+    );
+    assert_eq!(
+        serde_json::to_value(pages).unwrap(),
+        serde_json::to_value(app.search_pages(query()).unwrap().pages).unwrap()
+    );
+}
+
+#[test]
+fn initial_text_claim_and_publication_leave_unrelated_index_rows_in_place() {
+    use knowledge_garden::application::PageSearchRequest;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("collection");
+    let mut app = Application::open_with_semantic_provider(&root, Arc::new(Topics)).unwrap();
+    let input = temp.path().join("first.txt");
+    fs::write(&input, "Maya at Riverside #water.").unwrap();
+    app.import_source(&input, AcquisitionMethod::Picker)
+        .unwrap();
+    app.resume_due_semantic_jobs().unwrap();
+    let audit = rusqlite::Connection::open(root.join(".derived/lookup.sqlite")).unwrap();
+    audit
+        .execute_batch(
+            "CREATE TRIGGER retained_sources BEFORE DELETE ON sources BEGIN
+             SELECT RAISE(ABORT, 'deleted an unrelated source');
+         END;
+         CREATE TRIGGER retained_pages BEFORE DELETE ON knowledge_pages BEGIN
+             SELECT RAISE(ABORT, 'deleted an unrelated page');
+         END;",
+        )
+        .unwrap();
+    let second = temp.path().join("second.txt");
+    fs::write(&second, "Maya at Bay #fieldwork.").unwrap();
+    let source = app
+        .import_source(&second, AcquisitionMethod::Picker)
+        .unwrap();
+    let job = app.claim_due_semantic_jobs(1).unwrap().pop().unwrap();
+    let results = app
+        .search_pages(PageSearchRequest {
+            processing_status: Some("processing".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(results.pages.len(), 1);
+    assert_eq!(results.pages[0].source_id, source.info.source_id);
+    let result = Topics.form_knowledge(&job.source_text);
+    app.finish_semantic_job(job, result).unwrap();
+    let inspect = |app: &mut Application| {
+        let tagged = app
+            .search_pages(PageSearchRequest {
+                tags: vec!["fieldwork".into()],
+                processing_status: Some("complete".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tagged.pages.len(), 1);
+        assert_eq!(tagged.pages[0].source_id, source.info.source_id);
+        serde_json::json!({
+            "tagged": tagged,
+            "graph": app.path_graph_revision().unwrap(),
+            "groups": app.collection_groups(Default::default()).unwrap()
+        })
+    };
+    let before = inspect(&mut app);
+    drop(audit);
+    drop(app);
+    fs::remove_dir_all(root.join(".derived")).unwrap();
+    let after = inspect(&mut Application::open(&root).unwrap());
+    assert_eq!(before, after);
+}
+
+#[test]
+fn offline_initial_text_preserves_search_rows_and_rebuilds_to_the_same_status() {
+    use knowledge_garden::{application::PageSearchRequest, semantic::ProviderAvailability};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("collection");
+    let mut app = Application::open_with_semantic_provider(&root, Arc::new(Topics)).unwrap();
+    let input = temp.path().join("pending.txt");
+    fs::write(&input, "Maya at Riverside #water.").unwrap();
+    let source = app
+        .import_source(&input, AcquisitionMethod::Picker)
+        .unwrap();
+    let job = app.claim_due_semantic_jobs(1).unwrap().pop().unwrap();
+    let audit = rusqlite::Connection::open(root.join(".derived/lookup.sqlite")).unwrap();
+    audit
+        .execute_batch(
+            "CREATE TRIGGER no_rebuild BEFORE DELETE ON sources BEGIN
+        SELECT RAISE(ABORT, 'an offline retry rebuilt the collection');
+    END;",
+        )
+        .unwrap();
+    app.finish_semantic_job(
+        job,
+        Err(ProviderError::unavailable(
+            "offline".into(),
+            ProviderAvailability::Network,
+        )),
+    )
+    .unwrap();
+    let inspect = |app: &mut Application| {
+        let results = app
+            .search_pages(PageSearchRequest {
+                processing_status: Some("pending".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(results.pages.len(), 1);
+        assert_eq!(results.pages[0].source_id, source.info.source_id);
+        serde_json::json!({"results":results,"revision":app.path_graph_revision().unwrap()})
+    };
+    let before = inspect(&mut app);
+    drop(audit);
+    drop(app);
+    fs::remove_dir_all(root.join(".derived")).unwrap();
+    assert_eq!(before, inspect(&mut Application::open(&root).unwrap()));
+}
+
+#[test]
+fn reading_one_indexed_page_verifies_its_own_baseline_independently() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("collection");
+    let mut app = Application::open_with_semantic_provider(&root, Arc::new(Topics)).unwrap();
+    let input = temp.path().join("fixture.txt");
+    fs::write(&input, "Maya at Riverside #water.").unwrap();
+    let source = app
+        .import_source(&input, AcquisitionMethod::Picker)
+        .unwrap();
+    app.resume_due_semantic_jobs().unwrap();
+    let pages = app
+        .open_source(&source.info.source_id)
+        .unwrap()
+        .knowledge_pages;
+    assert_eq!(pages.len(), 2);
+    let expected = app.open_knowledge_page(&pages[0].page_id).unwrap();
+    let records = root.join(".recovery/trusted-pages/records");
+    let record = records.join(hex::encode(Sha256::digest(pages[1].path.as_bytes())));
+    assert!(record.is_file());
+    fs::write(&record, "invalid trusted record").unwrap();
+    assert_eq!(
+        app.open_knowledge_page(&pages[0].page_id).unwrap().markdown,
+        expected.markdown
+    );
+    assert!(app.open_knowledge_page(&pages[1].page_id).is_err());
+    assert!(app.open_knowledge_page("page-../../unrelated").is_err());
+}

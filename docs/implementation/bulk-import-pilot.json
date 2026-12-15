@@ -1,0 +1,33 @@
+{
+  "build_profile": "release",
+  "bytes_per_second": 3391.4651948683895,
+  "cold_rebuild_seconds": 5.13422525,
+  "collection_disk_kib": 5752,
+  "concurrent_navigation_p50_us": 90212,
+  "concurrent_navigation_p95_us": 196780,
+  "concurrent_navigation_samples": 4,
+  "concurrent_search_samples": 4,
+  "corpus_bytes": 47370,
+  "files": 6,
+  "group_expansion_p95_us": 494,
+  "hardware": {
+    "build": "26A434",
+    "macos": "27.0.1",
+    "memory_bytes": "51539607552",
+    "model": "Mac17,9"
+  },
+  "import_seconds": 13.967414459,
+  "incremental_update_seconds": 1.764452291,
+  "index_refresh_seconds": 0.227725416,
+  "meaning_search_us": 54487,
+  "open_p95_us": 84692,
+  "peak_rss_bytes": 696123392,
+  "published_facts_before_update": 72,
+  "search_p95_us": 112086,
+  "sources_per_second": 0.4295712723075858,
+  "startup_seconds": 1.7469803339999999,
+  "synthetic_sources": 6,
+  "worker_p50_us": 128103,
+  "worker_p95_us": 9062545,
+  "worker_turns": 4
+}

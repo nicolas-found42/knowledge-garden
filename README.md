@@ -8,7 +8,7 @@ Choose **Add source**, or drop a file anywhere in the window. **Sources** opens 
 
 Files are accepted even when their format cannot be interpreted. [Source processing coverage](docs/implementation/file-coverage.md) describes the supported document and media routes, their limits, and the distinction between retaining an original and understanding it. Extraction and model output can be incomplete or mistaken; inspect the linked evidence.
 
-**Pivot in progress:** migration and removal safety, large-source processing, and final application acceptance are still being completed. Do not use this development checkout to migrate or remove sources from a valuable collection until those gates pass. See [the acceptance matrix](docs/pivot-acceptance.md).
+**Pivot in progress:** migration and removal safety, large-source processing, and final application acceptance are still being completed. Do not use this development checkout to migrate or remove sources from a valuable collection until those gates pass. See [the acceptance matrix](docs/pivot-acceptance.md) and [release evidence and remaining checks](docs/release-verification.md).
 
 ## Run and build
 
@@ -16,7 +16,7 @@ On Apple Silicon macOS 26 or later, install Xcode 26 Command Line Tools, Rust vi
 
 Install Ollama for macOS and download `qwen2.5vl:7b` with `ollama pull qwen2.5vl:7b` while Ollama is running. The visual worker currently expects `/usr/local/bin/ollama` and starts its own local service for inference; it does not require an open terminal session. Qwen interprets images locally, while bundled Whisper transcribes audio locally. See [the model experiment](docs/research/pivot-model-experiment.md) for measured limits and unresolved qualification.
 
-Semantic judgments use `typesafe/jev-1.14` remotely through OpenRouter. Supply `OPENROUTER_API_KEY` in the app's environment or store a generic password in macOS Keychain with service `Knowledge Garden Provider Keys` and account `openrouter`. Do not put the key in the collection or source files. [Provider policy](docs/implementation/provider-policy.md) describes what evidence may be sent and the current minimization limitation.
+Semantic judgments use `typesafe/jev-1.14` remotely through OpenRouter. Supply `OPENROUTER_API_KEY` in the app's environment or store a generic password in macOS Keychain with service `Knowledge Garden Provider Keys` and account `openrouter`. Knowledge Garden only reads an existing Keychain entry when macOS permits silent access. Locked, missing or permission-restricted items leave work queued. The app never asks macOS to unlock or create a keychain. Do not put the key in the collection or source files. [Provider policy](docs/implementation/provider-policy.md) describes what evidence may be sent and the current minimization limitation.
 
 **Processing setup** offers separate on-demand checks for the local model and Jev connection. Both checks use built-in test content; a successful check confirms a response, not the accuracy of future interpretations. The local check loads the model and can take time and memory.
 

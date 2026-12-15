@@ -960,13 +960,20 @@ fn replacement_recording_resets_transcript_and_transcribes_the_pending_original_
         after_transcription.info.asset
     )));
     assert!(after_transcription.body.contains("old recording words"));
-    assert!(after_transcription
+    // Resolve the literal Markdown destination as an external reader would.
+    let link = after_transcription
         .body
-        .contains("[Open this retained replacement original](../sources/"));
-    assert!(after_transcription.body.contains(&format!(
-        "/versions/{replacement_version_id}/{})",
-        replacement_version.asset
-    )));
+        .split_once("[Open this retained replacement original](")
+        .unwrap()
+        .1
+        .split_once(')')
+        .unwrap()
+        .0;
+    let index = app.page_path(&replacement.info.source_id).unwrap();
+    assert_eq!(
+        fs::read(index.parent().unwrap().join(link)).unwrap(),
+        new_bytes
+    );
     assert!(after_transcription
         .body
         .contains("Candidate transcript · not published"));
@@ -1204,7 +1211,7 @@ fn zero_recognized_replacement_stays_unpublished_with_the_prior_original_current
         .contains(&format!("[Play retained original]({})", after.info.asset)));
     assert!(after
         .body
-        .contains("[Open this retained replacement original](../sources/"));
+        .contains("[Open this retained replacement original](../../sources/"));
     assert!(after.body.contains(&format!(
         "/versions/{candidate_id}/{})",
         candidate_version.asset
@@ -2321,108 +2328,120 @@ fn invalid_transcriber_envelopes_do_not_advance_or_publish_partial_guesswork_aft
 }
 
 #[test]
-fn real_local_acoustic_challenges_remain_qualified_searchable_and_retained_after_restart() {
+fn real_local_acoustic_challenges_accent() {
+    assert_acoustic_challenge("accent-en-in.wav", "library");
+}
+
+#[test]
+fn real_local_acoustic_challenges_low_noise() {
+    assert_acoustic_challenge("low-noise.wav", "binder");
+}
+
+#[test]
+fn real_local_acoustic_challenges_overlap() {
+    assert_acoustic_challenge("overlap-two-voices.wav", "delivery");
+}
+
+#[test]
+fn real_local_acoustic_challenges_partial_sentence() {
+    assert_acoustic_challenge("partial-final-sentence.wav", "inspection");
+}
+
+fn assert_acoustic_challenge(name: &str, query: &str) {
     let _asr_lock = LOCAL_ASR_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/audio");
     // Source-only labels and mechanical composition were frozen before ASR on October 7.
     // These checks deliberately preserve the overlapping voice omission as a quality limit.
-    for (name, query) in [
-        ("accent-en-in.wav", "library"),
-        ("low-noise.wav", "binder"),
-        ("overlap-two-voices.wav", "delivery"),
-        ("partial-final-sentence.wav", "inspection"),
-    ] {
-        let workspace = tempdir().unwrap();
-        let collection = workspace.path().join("collection");
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/audio-challenges")
-            .join(name);
-        let original = fs::read(&fixture).unwrap();
-        let mut app = Application::open_with_all_providers(
-            &collection,
-            Arc::new(EmptyProvider),
-            Arc::new(LocalExtractor),
-            Arc::new(WhisperAudioProcessor::new(&assets)),
-        )
+    let workspace = tempdir().unwrap();
+    let collection = workspace.path().join("collection");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/audio-challenges")
+        .join(name);
+    let original = fs::read(&fixture).unwrap();
+    let mut app = Application::open_with_all_providers(
+        &collection,
+        Arc::new(EmptyProvider),
+        Arc::new(LocalExtractor),
+        Arc::new(WhisperAudioProcessor::new(&assets)),
+    )
+    .unwrap();
+    let imported = app
+        .import_source(&fixture, AcquisitionMethod::Picker)
         .unwrap();
-        let imported = app
-            .import_source(&fixture, AcquisitionMethod::Picker)
-            .unwrap();
-        app.resume_due_audio_jobs().unwrap();
-        let page = app.open_source(&imported.info.source_id).unwrap();
-        let audio = page.info.audio_processing.as_ref().unwrap();
-        assert_eq!(audio.state, "complete", "{name}: {}", audio.detail);
-        assert_eq!(audio.next_start_ms, audio.duration_ms);
-        assert!(!audio.segments.is_empty(), "{name}");
-        assert!(audio
-            .segments
+    app.resume_due_audio_jobs().unwrap();
+    let page = app.open_source(&imported.info.source_id).unwrap();
+    let audio = page.info.audio_processing.as_ref().unwrap();
+    assert_eq!(audio.state, "complete", "{name}: {}", audio.detail);
+    assert_eq!(audio.next_start_ms, audio.duration_ms);
+    assert!(!audio.segments.is_empty(), "{name}");
+    assert!(audio
+        .segments
+        .iter()
+        .all(|segment| segment.speaker.is_none()
+            && segment.confidence.is_none()
+            && segment.end_ms <= audio.duration_ms
+            && !segment.segment_id.is_empty()));
+    for qualification in [
+        "best-guess transcript",
+        "Silence, overlap",
+        "timestamps are estimates",
+        "speakers remain unidentified",
+    ] {
+        assert!(page.body.contains(qualification), "{name}: {qualification}");
+    }
+    assert!(page.body.contains("Play retained original"));
+    let coverage = page.info.extraction_coverage.as_ref().unwrap();
+    assert!(coverage
+        .iter()
+        .all(|part| part.status != knowledge_garden::office::CoverageStatus::Complete));
+    let results = app
+        .search_pages(PageSearchRequest {
+            query: query.into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        results
+            .pages
             .iter()
-            .all(|segment| segment.speaker.is_none()
-                && segment.confidence.is_none()
-                && segment.end_ms <= audio.duration_ms
-                && !segment.segment_id.is_empty()));
-        for qualification in [
-            "best-guess transcript",
-            "Silence, overlap",
-            "timestamps are estimates",
-            "speakers remain unidentified",
-        ] {
-            assert!(page.body.contains(qualification), "{name}: {qualification}");
-        }
-        assert!(page.body.contains("Play retained original"));
-        let coverage = page.info.extraction_coverage.as_ref().unwrap();
-        assert!(coverage
-            .iter()
-            .all(|part| part.status != knowledge_garden::office::CoverageStatus::Complete));
-        let results = app
-            .search_pages(PageSearchRequest {
-                query: query.into(),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(
-            results
-                .pages
-                .iter()
-                .any(|result| result.source_id == imported.info.source_id),
-            "{name}"
-        );
-        let ids: Vec<_> = audio
+            .any(|result| result.source_id == imported.info.source_id),
+        "{name}"
+    );
+    let ids: Vec<_> = audio
+        .segments
+        .iter()
+        .map(|segment| segment.segment_id.clone())
+        .collect();
+    println!("{name}: duration={} ms; transcript={:?}; coverage remains partial; speakers/confidence unknown", audio.duration_ms,
+            audio.segments.iter().map(|segment| (&segment.text, segment.start_ms, segment.end_ms)).collect::<Vec<_>>());
+    drop(app);
+    let mut restarted = Application::open_with_all_providers(
+        &collection,
+        Arc::new(EmptyProvider),
+        Arc::new(LocalExtractor),
+        Arc::new(WhisperAudioProcessor::new(&assets)),
+    )
+    .unwrap();
+    restarted.resume_due_audio_jobs().unwrap();
+    let after = restarted.open_source(&imported.info.source_id).unwrap();
+    assert_eq!(
+        after
+            .info
+            .audio_processing
+            .as_ref()
+            .unwrap()
             .segments
             .iter()
             .map(|segment| segment.segment_id.clone())
-            .collect();
-        println!("{name}: duration={} ms; transcript={:?}; coverage remains partial; speakers/confidence unknown", audio.duration_ms,
-            audio.segments.iter().map(|segment| (&segment.text, segment.start_ms, segment.end_ms)).collect::<Vec<_>>());
-        drop(app);
-        let mut restarted = Application::open_with_all_providers(
-            &collection,
-            Arc::new(EmptyProvider),
-            Arc::new(LocalExtractor),
-            Arc::new(WhisperAudioProcessor::new(&assets)),
-        )
-        .unwrap();
-        restarted.resume_due_audio_jobs().unwrap();
-        let after = restarted.open_source(&imported.info.source_id).unwrap();
-        assert_eq!(
-            after
-                .info
-                .audio_processing
-                .as_ref()
-                .unwrap()
-                .segments
-                .iter()
-                .map(|segment| segment.segment_id.clone())
-                .collect::<Vec<_>>(),
-            ids
-        );
-        assert_eq!(
-            fs::read(restarted.original_path(&imported.info.source_id).unwrap()).unwrap(),
-            original
-        );
-    }
+            .collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(
+        fs::read(restarted.original_path(&imported.info.source_id).unwrap()).unwrap(),
+        original
+    );
 }
 
 #[test]

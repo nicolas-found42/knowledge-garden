@@ -83,6 +83,37 @@ impl Application {
         ))
     }
 
+    // The lease and checkpoint are durable, but partial drafts aren't published.
+    // First imports change status on each claim. For a replacement both states
+    // project to update_pending, with the prior version still serving searches.
+    pub(super) fn index_text_chunk_progress(&mut self, info: &SourceInfo) -> Result<()> {
+        if info.current_version_id.is_none() {
+            if self.index_first_text_projection(info, false)? {
+                return Ok(());
+            }
+        } else if !self.migration_import
+            && info.pending_version_id.is_some()
+            && processing_status(info) == "update_pending"
+            && self.index.query_row(
+                "SELECT EXISTS(
+                     SELECT 1 FROM sources s
+                     JOIN query_page_metadata m ON m.source_id=s.source_id
+                     JOIN search_rowids r ON r.page_id=m.page_id
+                     JOIN page_search f ON f.rowid=r.fts_rowid
+                     WHERE s.source_id=?1 AND s.summary=?2 AND m.page_id=?3
+                       AND m.processing_status='update_pending'
+                       AND f.page_id=m.page_id AND f.source_id=m.source_id
+                       AND f.processing_status=m.processing_status
+                 )",
+                params![info.source_id, summary_json(info)?, info.page_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
+        self.index_page(info)
+    }
+
     // Called only after the active version, generation and lease were checked.
     // A committed chunk is not knowledge: publication waits for the complete chain.
     pub(super) fn stage_text_chunk(
@@ -183,7 +214,7 @@ impl Application {
                 version.retryable_provider_failures = 0;
             }
             self.write_source_page(page)?;
-            self.index_page(&page.info)?;
+            self.index_text_chunk_progress(&page.info)?;
             return Ok(None);
         }
         let complete = text_chunk_staging::aggregate(

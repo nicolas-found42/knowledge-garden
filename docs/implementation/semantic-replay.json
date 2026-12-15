@@ -1,0 +1,150 @@
+{
+  "mode": "deterministic integrity checks and local English retrieval",
+  "live_provider": false,
+  "fixture_sha256": "69514f714428b225ca738f6a4cae41115ed999f351d6c8e5fe7bd8a4130e1a38",
+  "revision": "bc9f6d37d2e1d3d9f9b323c51833a0ec6029698e",
+  "categories": {
+    "replacement": {
+      "cases": 1,
+      "passed": 1
+    },
+    "correction": {
+      "cases": 1,
+      "passed": 1
+    },
+    "identity": {
+      "cases": 2,
+      "passed": 2
+    },
+    "ordering": {
+      "cases": 1,
+      "passed": 1
+    },
+    "support": {
+      "cases": 2,
+      "passed": 2
+    },
+    "partial extraction": {
+      "cases": 1,
+      "passed": 1
+    },
+    "wrong deletion": {
+      "cases": 2,
+      "passed": 2
+    },
+    "outage": {
+      "cases": 2,
+      "passed": 2
+    },
+    "provenance": {
+      "cases": 1,
+      "passed": 1
+    },
+    "qualification": {
+      "cases": 1,
+      "passed": 1
+    },
+    "wrong addition": {
+      "cases": 2,
+      "passed": 2
+    },
+    "quota": {
+      "cases": 1,
+      "passed": 1
+    },
+    "routing": {
+      "cases": 1,
+      "passed": 1
+    },
+    "unavailability": {
+      "cases": 1,
+      "passed": 1
+    },
+    "retrieval": {
+      "cases": 1,
+      "passed": 1
+    }
+  },
+  "failed_or_incomplete_suites": [],
+  "retrieval": {
+    "queries": 8,
+    "top_one_misses": 0,
+    "returned": 25,
+    "other_titles": 17,
+    "cases": [
+      {
+        "expected": "paddling-notes",
+        "query": "notes about the river trip",
+        "titles": [
+          "paddling-notes",
+          "river-storm"
+        ]
+      },
+      {
+        "expected": "retain-originals",
+        "query": "how we decided to keep source files",
+        "titles": [
+          "retain-originals",
+          "discard-cache",
+          "successful-release",
+          "rotate-api-keys",
+          "deferred-release",
+          "night-drive",
+          "password-reset"
+        ]
+      },
+      {
+        "expected": "heating-meeting",
+        "query": "meeting about broken heating",
+        "titles": [
+          "heating-meeting",
+          "warming-weather"
+        ]
+      },
+      {
+        "expected": "deferred-release",
+        "query": "announcement about postponed launch",
+        "titles": [
+          "deferred-release",
+          "successful-release",
+          "warming-weather"
+        ]
+      },
+      {
+        "expected": "clear-sky-camp",
+        "query": "where did we sleep under the stars?",
+        "titles": [
+          "clear-sky-camp",
+          "night-drive"
+        ]
+      },
+      {
+        "expected": "cardamom-buns",
+        "query": "recipe for grandma's cardamom buns",
+        "titles": [
+          "cardamom-buns",
+          "pasta-recipe"
+        ]
+      },
+      {
+        "expected": "marathon-recovery",
+        "query": "records about marathon injury recovery",
+        "titles": [
+          "marathon-recovery",
+          "sports-record"
+        ]
+      },
+      {
+        "expected": "rotate-api-keys",
+        "query": "security decision on rotating API keys",
+        "titles": [
+          "rotate-api-keys",
+          "discard-cache",
+          "password-reset",
+          "retain-originals",
+          "successful-release"
+        ]
+      }
+    ]
+  }
+}

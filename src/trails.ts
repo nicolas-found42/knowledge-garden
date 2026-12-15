@@ -353,7 +353,7 @@ export function trailPanel(
       host.hidden = !host.hidden;
       if (!host.hidden) heading.focus();
     },
-    replace(next: TrailStop[]) {
+    replace(next: TrailStop[], selectedStop?: string) {
       invalidate();
       stops = structuredClone(next);
       resolvedStops.clear();
@@ -363,12 +363,19 @@ export function trailPanel(
           if (token !== generation) return;
           for (const stop of resolved)
             resolvedStops.set(stop.stop.stop_id, stop);
-          draw();
+          const active = document.activeElement;
+          const focus =
+            active instanceof HTMLElement && list.contains(active)
+              ? active.dataset.focusId
+              : undefined;
+          const scroll = host.scrollTop;
+          draw(focus);
+          host.scrollTop = scroll;
         })
         .catch((reason) => {
           if (token === generation) error(reason);
         });
-      position = -1;
+      position = stops.findIndex((stop) => stop.stop_id === selectedStop);
       hasOrigin = false;
       choices.replaceChildren();
       suggestions.replaceChildren();
@@ -377,6 +384,7 @@ export function trailPanel(
       draw();
       host.hidden = false;
     },
+    selectedStop: () => stops[position]?.stop_id,
     stops: () => structuredClone(stops),
   };
 }

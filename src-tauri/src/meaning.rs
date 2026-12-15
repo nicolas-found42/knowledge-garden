@@ -15,7 +15,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokenizers::Tokenizer;
 use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
@@ -33,9 +33,38 @@ const MINIMUM_COSINE_SIMILARITY: f32 = 0.45;
 
 static ORT_INIT: OnceLock<Result<Environment, String>> = OnceLock::new();
 
+#[derive(Clone)]
+struct Encoder {
+    session: Arc<Mutex<Session>>,
+    tokenizer: Arc<Tokenizer>,
+}
+
+/// A single newly copied document. Never holds SQLite, a collection lock
+/// or a reference to the live vector file while running the model.
+pub(crate) struct EmbeddingJob {
+    encoder: Encoder,
+    body: String,
+    first_row: i64,
+}
+
+pub(crate) struct PreparedEmbedding {
+    pub(crate) first_row: i64,
+    digest: String,
+    chunks: Result<Vec<Vec<f32>>, String>,
+}
+
+impl EmbeddingJob {
+    pub(crate) fn run(self) -> PreparedEmbedding {
+        PreparedEmbedding {
+            first_row: self.first_row,
+            digest: hex::encode(Sha256::digest(self.body.as_bytes())),
+            chunks: self.encoder.document_chunks(&self.body),
+        }
+    }
+}
+
 pub struct MeaningSearch {
-    session: Session,
-    tokenizer: Tokenizer,
+    encoder: Encoder,
     index_path: PathBuf,
     needs_rebuild: bool,
 }
@@ -140,8 +169,10 @@ impl MeaningSearch {
 
         let _ = &mut session;
         Ok(Self {
-            session,
-            tokenizer,
+            encoder: Encoder {
+                session: Arc::new(Mutex::new(session)),
+                tokenizer: Arc::new(tokenizer),
+            },
             index_path,
             needs_rebuild,
         })
@@ -158,11 +189,19 @@ impl MeaningSearch {
     }
 
     pub fn embed_query(&mut self, query: &str) -> Result<Vec<f32>, String> {
-        self.embed(&format!("{QUERY_PREFIX}{query}"))
+        self.encoder.embed(&format!("{QUERY_PREFIX}{query}"))
     }
 
     pub fn embed_document(&mut self, text: &str) -> Result<Vec<f32>, String> {
-        self.embed(text)
+        self.encoder.embed(text)
+    }
+
+    pub(crate) fn prepare(&self, first_row: i64, body: String) -> EmbeddingJob {
+        EmbeddingJob {
+            encoder: self.encoder.clone(),
+            first_row,
+            body,
+        }
     }
 
     /// Incrementally reconcile vectors against current SQLite search documents.
@@ -170,10 +209,22 @@ impl MeaningSearch {
     /// The dirty marker protects process-interruption recovery; directory-entry
     /// power-loss guarantees depend on the target filesystem and platform.
     pub fn sync(&mut self, database: &Connection) -> Result<(), String> {
+        self.sync_from(database, None, None)
+    }
+
+    /// A first import appends search documents, possibly rewriting its source
+    /// row. Updates that can withdraw a page must request a full reconciliation.
+    pub(crate) fn sync_from(
+        &mut self,
+        database: &Connection,
+        first_new_row: Option<i64>,
+        mut prepared: Option<PreparedEmbedding>,
+    ) -> Result<(), String> {
         // The vector file and SQLite lookup table cannot be committed atomically
         // together. Leave a durable marker until both have been saved so startup
         // can discard and rebuild either side after an interrupted sync.
-        let mut rebuild_required = self.needs_rebuild;
+        let mut rebuild_required =
+            self.needs_rebuild || self.index_path.with_extension("dirty").exists();
         self.needs_rebuild = true;
         self.write_dirty_marker()?;
         database
@@ -202,6 +253,12 @@ impl MeaningSearch {
                 }
             }
         };
+        // Keep the dirty marker through both commits. A process exit at any
+        // point forces a complete rebuild on the next open.
+        let metadata = database
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        let first_new_row = first_new_row.filter(|_| !rebuild_required);
         if rebuild_required {
             database
                 .execute("DELETE FROM meaning_vectors", [])
@@ -210,10 +267,10 @@ impl MeaningSearch {
                 })?;
         }
         let mut statement = database.prepare(
-            "SELECT page_id, title, kind, content FROM page_search WHERE doc_kind='page' ORDER BY page_id"
+            "SELECT page_id, title, kind, content FROM page_search WHERE rowid>=?1 AND doc_kind='page' ORDER BY page_id"
         ).map_err(|error| format!("Could not read current pages for meaning indexing: {error}"))?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([first_new_row.unwrap_or(i64::MIN)], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -252,7 +309,12 @@ impl MeaningSearch {
                 .execute("DELETE FROM meaning_vectors WHERE page_id=?1", [&page_id])
                 .map_err(|error| error.to_string())?;
 
-            let chunks = self.document_chunks(&body)?;
+            // Foreground edits can remove the row or replace its bytes during
+            // inference. Only reuse vectors for exactly the current input.
+            let chunks = match prepared.take_if(|value| value.digest == digest) {
+                Some(value) => value.chunks?,
+                None => self.encoder.document_chunks(&body)?,
+            };
             for (chunk_index, vector) in chunks.iter().enumerate() {
                 let key = stable_vector_key(&page_id, chunk_index);
                 if index.size() >= index.capacity() {
@@ -271,10 +333,16 @@ impl MeaningSearch {
             }
         }
 
-        {
-            let mut query = database.prepare(
-                "SELECT v.vector_key FROM meaning_vectors v LEFT JOIN page_search p ON p.page_id=v.page_id AND p.doc_kind='page' WHERE p.page_id IS NULL"
-            ).map_err(|error| error.to_string())?;
+        drop(statement);
+        if first_new_row.is_none() {
+            // Materialize the live IDs once. An equality join against an
+            // unindexed FTS column can rescan every page for every vector.
+            let mut query = database
+                .prepare(
+                    "SELECT vector_key FROM meaning_vectors WHERE page_id NOT IN
+                 (SELECT page_id FROM page_search WHERE doc_kind='page')",
+                )
+                .map_err(|error| error.to_string())?;
             let rows = query
                 .query_map([], |row| row.get::<_, i64>(0))
                 .map_err(|error| error.to_string())?;
@@ -282,10 +350,11 @@ impl MeaningSearch {
                 let key = row.map_err(|error| error.to_string())?;
                 let _ = index.remove(key as u64);
             }
+            database.execute(
+                "DELETE FROM meaning_vectors WHERE page_id NOT IN (SELECT page_id FROM page_search WHERE doc_kind='page')", [],
+            ).map_err(|error| error.to_string())?;
         }
-        database.execute(
-            "DELETE FROM meaning_vectors WHERE page_id NOT IN (SELECT page_id FROM page_search WHERE doc_kind='page')", [],
-        ).map_err(|error| error.to_string())?;
+        metadata.commit().map_err(|error| error.to_string())?;
         index
             .save(&self.index_path.to_string_lossy())
             .map_err(|error| format!("Could not save the local meaning index: {error}"))?;
@@ -396,8 +465,10 @@ impl MeaningSearch {
             .map(|(key, distance)| (key, 1.0 - distance))
             .collect())
     }
+}
 
-    fn embed(&mut self, text: &str) -> Result<Vec<f32>, String> {
+impl Encoder {
+    fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
         let encoding = self
             .tokenizer
             .encode(text, true)
@@ -411,7 +482,7 @@ impl MeaningSearch {
         self.embed_ids(&ids)
     }
 
-    fn document_chunks(&mut self, text: &str) -> Result<Vec<Vec<f32>>, String> {
+    fn document_chunks(&self, text: &str) -> Result<Vec<Vec<f32>>, String> {
         let encoding = self
             .tokenizer
             .encode(text, true)
@@ -442,14 +513,19 @@ impl MeaningSearch {
             .collect()
     }
 
-    fn embed_ids(&mut self, ids: &[i64]) -> Result<Vec<f32>, String> {
+    fn embed_ids(&self, ids: &[i64]) -> Result<Vec<f32>, String> {
         if ids.is_empty() || ids.len() > 512 {
             return Err("Meaning model input must contain 1 to 512 tokens.".into());
         }
         let length = ids.len();
         let mask = vec![1_i64; length];
         let types = vec![0_i64; length];
-        let outputs = self.session.run(ort::inputs![
+        // Release the runtime after each chunk to admit interactive queries.
+        let mut session = self
+            .session
+            .lock()
+            .map_err(|_| "Meaning encoder stopped unexpectedly.".to_owned())?;
+        let outputs = session.run(ort::inputs![
             "input_ids" => Tensor::from_array(([1, length], ids.to_vec())).map_err(|error| error.to_string())?,
             "attention_mask" => Tensor::from_array(([1, length], mask)).map_err(|error| error.to_string())?,
             "token_type_ids" => Tensor::from_array(([1, length], types)).map_err(|error| error.to_string())?
@@ -484,7 +560,6 @@ fn filtered_search(
     let mut conditions = vec![
         "v.vector_key = ?".to_owned(),
         "p.page_id = v.page_id".to_owned(),
-        "p.doc_kind = 'page'".to_owned(),
     ];
     let mut values = vec![rusqlite::types::Value::Integer(0)];
     if !filters.tags.is_empty() {
@@ -516,8 +591,11 @@ fn filtered_search(
         conditions.push("p.processing_status = ?".into());
         values.push(status.to_owned().into());
     }
+    // USearch calls this predicate for each candidate. The page metadata
+    // contains only current pages and is keyed by page_id. Joining the FTS
+    // table on its UNINDEXED page_id would scan all text on each callback.
     let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM meaning_vectors v, page_search p WHERE {})",
+        "SELECT EXISTS(SELECT 1 FROM meaning_vectors v, query_page_metadata p WHERE {})",
         conditions.join(" AND ")
     );
     let statement = database
@@ -617,7 +695,7 @@ mod tests {
         database
             .execute_batch(
                 "CREATE TABLE meaning_vectors(vector_key INTEGER PRIMARY KEY, page_id TEXT);
-                 CREATE TABLE page_search(page_id TEXT, doc_kind TEXT, event_date TEXT, format TEXT, processing_status TEXT);
+                 CREATE TABLE query_page_metadata(page_id TEXT PRIMARY KEY, event_date TEXT, format TEXT, processing_status TEXT);
                  CREATE TABLE page_tags(page_id TEXT, normalized TEXT);",
             )
             .unwrap();
@@ -641,7 +719,7 @@ mod tests {
                 .unwrap();
             database
                 .execute(
-                    "INSERT INTO page_search(page_id,doc_kind,event_date,format,processing_status) VALUES (?1,'page','2023-10-02','txt','complete')",
+                    "INSERT INTO query_page_metadata(page_id,event_date,format,processing_status) VALUES (?1,'2023-10-02','txt','complete')",
                     [page_id],
                 )
                 .unwrap();
@@ -656,7 +734,7 @@ mod tests {
             .unwrap();
         database
             .execute(
-                "INSERT INTO page_search(page_id,doc_kind,event_date,format,processing_status) VALUES ('page-eligible','page','2024-05-18','txt','complete')",
+                "INSERT INTO query_page_metadata(page_id,event_date,format,processing_status) VALUES ('page-eligible','2024-05-18','txt','complete')",
                 [],
             )
             .unwrap();

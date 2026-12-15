@@ -549,14 +549,22 @@ impl Application {
             pages: previous.pages.clone(),
         };
         let mut aliases = BTreeMap::<String, String>::new();
+        // Resolve moves and collisions once per scan. Walking every identity
+        // for each file makes even an unchanged link pass quadratic.
+        let mut moved_from = BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
         for (id, paths) in &candidates {
             if paths.len() != 1 {
+                ambiguous.extend(paths.iter().map(String::as_str));
                 diagnostics.push(CollectionDiagnostic { kind: "duplicate_identity".into(), paths: paths.clone(), detail: format!("{id} occurs in multiple files. Neither file is selected for publication or navigation.") });
                 continue;
             }
             let path = &paths[0];
             aliases.insert(format!("pages/{id}.md"), path.clone());
             if let Some(old) = previous.pages.get(id) {
+                if old != path {
+                    moved_from.insert(path.as_str(), old.as_str());
+                }
                 aliases.insert(old.clone(), path.clone());
             }
             ledger.pages.insert(id.clone(), path.clone());
@@ -585,26 +593,14 @@ impl Application {
             {
                 continue;
             }
-            let is_ambiguous = candidates
-                .values()
-                .any(|paths| paths.len() > 1 && paths.contains(path));
-            if is_ambiguous
+            if ambiguous.contains(path.as_str())
                 || (path.starts_with("pages/")
                     && text.starts_with("---\n")
                     && parse_knowledge_header(&text).is_err())
             {
                 continue;
             }
-            let origin = previous
-                .pages
-                .iter()
-                .find_map(|(id, old)| {
-                    candidates
-                        .get(id)
-                        .filter(|paths| paths.len() == 1 && paths[0] == *path && old != path)
-                        .map(|_| old.as_str())
-                })
-                .unwrap_or(path);
+            let origin = moved_from.get(path.as_str()).copied().unwrap_or(path);
             let rebased = map_markdown_links(&text, |href| {
                 if resolve_relative(path, href).is_some_and(|target| files.contains_key(&target)) {
                     return href.to_owned();

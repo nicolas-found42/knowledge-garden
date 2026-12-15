@@ -9,9 +9,18 @@ use std::{
 };
 
 fn response(status: &str, headers: &str, body: &str) -> OpenRouterSystemOneTransport {
+    response_with_length(status, headers, body, body.len())
+}
+
+fn response_with_length(
+    status: &str,
+    headers: &str,
+    body: &str,
+    length: usize,
+) -> OpenRouterSystemOneTransport {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/api/v1/systemone", listener.local_addr().unwrap());
-    let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}", body.len());
+    let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}", length);
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = Vec::new();
@@ -255,4 +264,41 @@ fn openrouter_rejects_other_models_and_fallbacks_before_connecting() {
             "rejected request opened a connection: {request}"
         );
     }
+}
+
+#[test]
+fn disconnect_after_headers_is_an_outage_but_complete_invalid_json_is_not() {
+    let query = json!({"model":"typesafe/jev-1.14"});
+    let interrupted = response_with_length("200 OK", "Retry-After: 12\r\n", "{", 50)
+        .complete("fixture", &query)
+        .unwrap_err();
+    assert_eq!(
+        interrupted.availability,
+        Some(ProviderAvailability::Network)
+    );
+    assert_eq!(interrupted.retry_after_ms, Some(12_000));
+    let malformed = response("200 OK", "", "{")
+        .complete("fixture", &query)
+        .unwrap_err();
+    assert_eq!(malformed.availability, None);
+    assert!(malformed.retryable);
+}
+
+#[test]
+fn redirects_cannot_forward_source_evidence_to_another_service() {
+    let error = response(
+        "307 Temporary Redirect",
+        "Location: http://127.0.0.1:1/unselected\r\n",
+        "",
+    )
+    .complete(
+        "fixture",
+        &json!({"model":"typesafe/jev-1.14","state":"private"}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.availability,
+        Some(ProviderAvailability::CapabilityUnavailable)
+    );
+    assert!(!error.message.contains("private"));
 }

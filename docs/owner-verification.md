@@ -1,5 +1,7 @@
 # Owner-run verification procedures
 
+See [release evidence and remaining checks](release-verification.md) for current automated procedures. Keep automated editor checks headless.
+
 > **Historical procedures:** The manual-edit and saved-view steps below predate [ADR 0009](adr/0009-sources-are-the-content-authority.md) and no longer define acceptance. The current pivot uses [its acceptance matrix](pivot-acceptance.md); do not edit generated facts or create issues to perform these older checks.
 
 These procedures close the acceptance criteria that need hardware, third-party

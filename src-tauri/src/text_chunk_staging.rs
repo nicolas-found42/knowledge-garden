@@ -148,18 +148,23 @@ pub struct ChunkStore {
 impl ChunkStore {
     pub fn open(dir: &Path, version: &str, generation: &str, total: u64) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let offset = checkpoint(dir, version, generation, total)?;
-        let mut start = 0;
+        // Audit the contiguous chain and its byte budget in the same pass.
+        // The cursor is a hint only, even when it appears current.
+        let mut offset = 0;
         let mut staged_bytes = 0u64;
-        while start < offset {
-            let chunk = read_committed(dir, start, version, generation, total)?;
+        while offset < total {
+            let chunk = match read_committed(dir, offset, version, generation, total) {
+                Ok(chunk) => chunk,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error),
+            };
             staged_bytes = staged_bytes
-                .checked_add(fs::symlink_metadata(record_path(dir, start))?.len())
+                .checked_add(fs::symlink_metadata(record_path(dir, offset))?.len())
                 .ok_or_else(|| invalid("staging size overflow"))?;
             if staged_bytes > MAX_RECORD_BYTES {
                 return Err(invalid("staged semantic results exceed the 8 MiB budget"));
             }
-            start = chunk.end;
+            offset = chunk.end;
         }
         let store = Self {
             dir: dir.to_owned(),
@@ -184,11 +189,29 @@ impl ChunkStore {
             total: self.total,
             offset: self.offset,
         };
+        let bytes = serde_json::to_vec(&cursor).map_err(|e| invalid(&e.to_string()))?;
+        let path = self.dir.join("cursor.json");
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(current) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            let mut existing = Vec::new();
+            if current.metadata()?.is_file()
+                && current
+                    .take(bytes.len() as u64 + 1)
+                    .read_to_end(&mut existing)
+                    .is_ok()
+                && existing == bytes
+            {
+                return Ok(());
+            }
+        }
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
-        serde_json::to_writer(&mut tmp, &cursor).map_err(|e| invalid(&e.to_string()))?;
+        tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(self.dir.join("cursor.json"))
-            .map_err(|e| e.error)?;
+        tmp.persist(path).map_err(|e| e.error)?;
         File::open(&self.dir)?.sync_all()
     }
 
