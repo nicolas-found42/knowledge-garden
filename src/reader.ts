@@ -579,7 +579,14 @@ export async function mountReader(
     }
   }
   type NavigationState =
-    | { kind: "trail"; stops: TrailStop[] }
+    | {
+        kind: "trail";
+        stops: TrailStop[];
+        selectedStop?: string;
+        panelScroll?: number;
+        scrollTop?: number;
+        windowScroll?: number;
+      }
     | {
         kind: "comparison";
         state: ComparisonViewState;
@@ -1076,7 +1083,14 @@ export async function mountReader(
   function captureState(): NavigationState | null {
     const mainArticle = main.querySelector("article");
     if (currentView === "trail") {
-      return { kind: "trail", stops: trailController.stops() };
+      return {
+        kind: "trail",
+        stops: trailController.stops(),
+        selectedStop: trailController.selectedStop(),
+        panelScroll: trailHost.scrollTop,
+        scrollTop: main.scrollTop,
+        windowScroll: window.scrollY,
+      };
     } else if (currentView === "comparison") {
       return {
         kind: "comparison",
@@ -2418,6 +2432,12 @@ export async function mountReader(
     const heading = element("h1", "Search your garden");
     const form = element("form");
     form.className = "search-form";
+    form.addEventListener("input", () => {
+      form.dataset.editing = "true";
+    });
+    form.addEventListener("change", () => {
+      form.dataset.editing = "true";
+    });
     const queryLabel = element("label", "Words or title");
     const query = element("input");
     query.type = "search";
@@ -2614,6 +2634,9 @@ export async function mountReader(
       open.className = "result-title";
       open.type = "button";
       open.dataset.pageId = result.page_id;
+      open.addEventListener("focus", () => {
+        currentSelectedPageId = result.page_id;
+      });
       open.addEventListener("click", () => void openResult(result));
       const meta = element(
         "p",
@@ -2703,12 +2726,13 @@ export async function mountReader(
     if (push) pushCurrentState();
     message("Searching pages…");
     const results = await api.searchPages(request);
-    if (disposed || generation !== searchGeneration) return;
+    if (disposed || generation !== searchGeneration) return false;
     renderSearch(results, request);
     message(
       `${results.pages.length} matching ${results.pages.length === 1 ? "page" : "pages"}.`,
     );
     syncBackButton();
+    return true;
   }
 
   async function openResult(result: PageResult) {
@@ -2732,11 +2756,73 @@ export async function mountReader(
     }
   }
 
+  function restoreWindowScroll(top: number) {
+    if (window.scrollY !== top || window.scrollX !== 0) window.scrollTo(0, top);
+  }
+
+  function restoreSearchPosition(
+    state: Extract<NavigationState, { kind: "search" }>,
+    focus: boolean,
+  ) {
+    currentSelectedPageId = state.selectedPageId;
+    const selected = currentSelectedPageId
+      ? main.querySelector<HTMLButtonElement>(
+          `.search-result button[data-page-id="${CSS.escape(currentSelectedPageId)}"]`,
+        )
+      : null;
+    if (selected) {
+      if (focus) selected.focus({ preventScroll: true });
+    } else if (state.selectedPageId) {
+      currentSelectedPageId = null;
+      message(
+        "The previous selection is no longer in these results. Your search and filters are still here.",
+      );
+    }
+    main.scrollTop = state.scrollTop;
+    restoreWindowScroll(state.windowScroll);
+  }
+
+  async function refreshSearch(request: PageSearchRequest) {
+    // Background refreshes must never submit a draft, take focus from the
+    // keyboard user or replace a newer result set that won the race.
+    const generation = searchGeneration;
+    const form = main.querySelector<HTMLFormElement>(".search-form");
+    const editing = () =>
+      form?.dataset.editing || form?.contains(document.activeElement);
+    if (editing()) return;
+    const results = await api.searchPages(request);
+    if (
+      disposed ||
+      generation !== searchGeneration ||
+      currentView !== "search" ||
+      currentSearch !== request ||
+      editing()
+    )
+      return;
+    const state = captureState();
+    if (state?.kind !== "search") return;
+    const focus =
+      document.activeElement?.matches(".search-result button[data-page-id]") ??
+      false;
+    renderSearch(results, request);
+    restoreSearchPosition(state, focus);
+    syncBackButton();
+  }
+
   async function restoreNavigation(state: NavigationState) {
     const restoration = searchGeneration;
     if (state.kind === "trail") {
-      trailController.replace(state.stops);
+      trailController.replace(state.stops, state.selectedStop);
       showTrailOverview();
+      if (state.selectedStop)
+        trailHost
+          .querySelector<HTMLElement>(
+            `[data-focus-id="trail-stop-${CSS.escape(state.selectedStop)}"]`,
+          )
+          ?.focus({ preventScroll: true });
+      trailHost.scrollTop = state.panelScroll ?? 0;
+      main.scrollTop = state.scrollTop ?? 0;
+      restoreWindowScroll(state.windowScroll ?? 0);
       return;
     }
     if (state.kind === "comparison") {
@@ -2749,7 +2835,7 @@ export async function mountReader(
       )
         return;
       main.scrollTop = state.scrollTop;
-      window.scrollTo(0, state.windowScroll);
+      restoreWindowScroll(state.windowScroll);
       if (state.focusId)
         main
           .querySelector<HTMLElement>(
@@ -2759,7 +2845,7 @@ export async function mountReader(
     } else if (state.kind === "collection") {
       showCollection(state.state);
       main.scrollTop = state.scrollTop;
-      window.scrollTo(0, state.windowScroll);
+      restoreWindowScroll(state.windowScroll);
       if (state.focusId)
         main
           .querySelector<HTMLElement>(
@@ -2778,7 +2864,7 @@ export async function mountReader(
         state.state.stale = true;
       }
       showBooleanQuery(state.state);
-      window.scrollTo(0, state.windowScroll);
+      restoreWindowScroll(state.windowScroll);
     } else if (state.kind === "timeline") {
       await runTimeline(state.request);
       selectedTimelineEntry = state.selectedEntry;
@@ -2790,18 +2876,10 @@ export async function mountReader(
         : null;
       selected?.focus({ preventScroll: true });
       main.scrollTop = state.scrollTop;
-      window.scrollTo(0, state.windowScroll);
+      restoreWindowScroll(state.windowScroll);
     } else if (state.kind === "search") {
-      await runSearch(state.request, false);
-      currentSelectedPageId = state.selectedPageId;
-      const selected = currentSelectedPageId
-        ? main.querySelector<HTMLButtonElement>(
-            `.search-result button[data-page-id="${CSS.escape(currentSelectedPageId)}"]`,
-          )
-        : null;
-      if (selected) selected.focus({ preventScroll: true });
-      main.scrollTop = state.scrollTop;
-      window.scrollTo(0, state.windowScroll);
+      if (!(await runSearch(state.request, false))) return;
+      restoreSearchPosition(state, true);
     } else if (state.kind === "paths") {
       await requestPathPage(state.state, state.state.requestCursor, true, true);
       main.scrollTop = state.state.scrollTop;
@@ -2811,7 +2889,7 @@ export async function mountReader(
             `[data-focus-id="${CSS.escape(state.focusId)}"]`,
           )
           ?.focus({ preventScroll: true });
-      window.scrollTo(0, state.windowScroll);
+      restoreWindowScroll(state.windowScroll);
     } else if (state.kind === "source") {
       const next = await api.openSource(state.sourceId);
       if (disposed || restoration !== searchGeneration) return;
@@ -2832,7 +2910,7 @@ export async function mountReader(
             `[data-focus-id="${CSS.escape(state.focusId)}"]`,
           )
           ?.focus({ preventScroll: true });
-      window.scrollTo(0, state.windowScroll);
+      restoreWindowScroll(state.windowScroll);
     } else {
       const next = await api.openKnowledgePage(state.pageId);
       if (disposed || restoration !== searchGeneration) return;
@@ -2853,7 +2931,7 @@ export async function mountReader(
             `[data-focus-id="${CSS.escape(state.focusId)}"]`,
           )
           ?.focus({ preventScroll: true });
-      window.scrollTo(0, state.windowScroll);
+      restoreWindowScroll(state.windowScroll);
     }
   }
 
@@ -3312,8 +3390,9 @@ export async function mountReader(
       }
       const changed =
         collectionRevision !== null && status.revision !== collectionRevision;
+      if (!status.complete) return;
       collectionRevision = status.revision;
-      if (!changed || !status.complete) return;
+      if (!changed) return;
       const knowledgeId = currentKnowledgePageId;
       if (knowledgeId) {
         const next = await api.openKnowledgePage(knowledgeId);
@@ -3322,7 +3401,7 @@ export async function mountReader(
             refreshArticle(() => showKnowledgePage(next));
         }
       } else if (currentView === "search" && currentSearch) {
-        await runSearch(currentSearch, false);
+        await refreshSearch(currentSearch);
       }
     } catch (error) {
       report(error);
@@ -3507,8 +3586,31 @@ export async function mountReader(
     );
     message("Source removed.");
   }
+  // A reader can scroll or move keyboard focus without navigating again.
+  // Coalesce movement and flush the last position on close or page suspension.
+  let savePositionTimer: number | undefined;
+  function savePosition() {
+    window.clearTimeout(savePositionTimer);
+    savePositionTimer = undefined;
+    if (!disposed && currentView !== "empty") persistNavigation(captureState());
+  }
+  function queuePositionSave() {
+    if (savePositionTimer === undefined)
+      savePositionTimer = window.setTimeout(savePosition, 200);
+  }
+  root.addEventListener("focusin", queuePositionSave);
+  root.addEventListener("scroll", queuePositionSave, true);
+  window.addEventListener("scroll", queuePositionSave);
+  window.addEventListener("pagehide", savePosition);
+  document.addEventListener("visibilitychange", savePosition);
   return () => {
+    savePosition();
     disposed = true;
+    root.removeEventListener("focusin", queuePositionSave);
+    root.removeEventListener("scroll", queuePositionSave, true);
+    window.removeEventListener("scroll", queuePositionSave);
+    window.removeEventListener("pagehide", savePosition);
+    document.removeEventListener("visibilitychange", savePosition);
     window.clearInterval(refreshTimer);
     root.removeEventListener("keydown", dismissPanel);
     unlisten();

@@ -4970,8 +4970,21 @@ it("restores the last page, scope, filters, selection, and scroll without a save
     "Riverside",
   );
   await user.click(screen.getByRole("checkbox", { name: "Tag riverside" }));
-  fireEvent.submit(root.querySelector(".search-form")!);
-  await screen.findByRole("button", { name: /Observation V17/ });
+  const submitted = root.querySelector(".search-form")!;
+  fireEvent.submit(submitted);
+  await waitFor(() => expect(submitted.isConnected).toBe(false));
+  const selected = screen.getByRole("button", {
+    name: /Observation V17/,
+  });
+  selected.focus();
+  expect(document.activeElement).toBe(selected);
+  screen.getByRole("main").scrollTop = 283;
+  fireEvent.scroll(screen.getByRole("main"));
+  window.dispatchEvent(new Event("pagehide"));
+  const stored = JSON.parse(
+    localStorage.getItem("knowledge-garden:last-navigation")!,
+  );
+  expect(stored).toMatchObject({ selectedPageId: "page-v17", scrollTop: 283 });
   dispose?.();
   dispose = undefined;
 
@@ -5004,6 +5017,10 @@ it("restores the last page, scope, filters, selection, and scroll without a save
   document.body.append(secondRoot);
   dispose = await mountReader(secondRoot, reopened);
   await screen.findByRole("heading", { name: "Search your garden" });
+  expect(screen.getByRole("main").scrollTop).toBe(283);
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: /Observation V17/ }),
+  );
   expect(reopened.searchPages).toHaveBeenCalledWith(
     expect.objectContaining({ query: "Riverside", tags: ["riverside"] }),
   );
@@ -5159,4 +5176,30 @@ it("keeps the keyboard in a URL draft while background processing refreshes the 
   await screen.findByText("Updated report");
   expect(document.activeElement).toBe(input);
   interval.mockRestore();
+});
+
+it("keeps an unfinished search and keyboard focus during a watched import", async () => {
+  const api = testApi();
+  let revision = 1;
+  api.collectionStatus = vi.fn(async () => ({
+    revision,
+    complete: true,
+    diagnostics: [],
+  }));
+  const root = document.createElement("div");
+  document.body.append(root);
+  vi.useFakeTimers();
+  dispose = await mountReader(root, api);
+  fireEvent.click(screen.getByRole("button", { name: "Search" }));
+  await vi.advanceTimersByTimeAsync(1);
+  const input = screen.getByRole("searchbox", { name: "Words or title" });
+  input.focus();
+  fireEvent.input(input, { target: { value: "Unsubmitted Riverside" } });
+  revision++;
+  await vi.advanceTimersByTimeAsync(3100);
+  expect(api.collectionStatus).toHaveBeenCalledTimes(2);
+  expect(
+    screen.getByRole("searchbox", { name: "Words or title" }),
+  ).toHaveProperty("value", "Unsubmitted Riverside");
+  expect(document.activeElement).toBe(input);
 });
