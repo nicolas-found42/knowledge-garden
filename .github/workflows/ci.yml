@@ -58,7 +58,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [package, collections, documents, media, core]
+        # Fourth and fifth concurrent Macs repeatedly waited 10–15 minutes
+        # or failed allocation. Keep three balanced groups on this pool.
+        lane: [package, collections, core]
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -141,7 +143,6 @@ jobs:
           TAURI_CONFIG: &test-config '{"bundle":{"resources":{"resources/audio/*":null,"resources/meaning/*":null}}}'
         run: npm run check:rust
       - name: Test Rust and native integrations
-        if: matrix.lane != 'package'
         env:
           TAURI_CONFIG: *test-config
           LANE: ${{ matrix.lane }}

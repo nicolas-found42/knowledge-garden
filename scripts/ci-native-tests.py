@@ -12,16 +12,24 @@ STARTUP = "clean_restart_of_nine_small_sources_opens_the_reader_promptly"
 # All other integration targets, including newly added ones, run in 'core'.
 # Real Whisper inferences are serial within a runner to bound memory usage.
 SUITES = {
-    "collections": {"collection_workflow", "path_exploration", "collection_groups"},
-    "documents": {"long_text_integration", "photo_import", "watched_directories"},
-    "media": {"video_workflow", "pdf_import", "background_lifecycle"},
+    "package": {"background_lifecycle"},
+    "collections": {
+        "collection_workflow", "path_exploration", "collection_groups",
+        "pdf_import", "photo_import", "watched_directories", "meaning_search",
+        "visual_inference", "visual_queue", "saved_views",
+    },
     "core": set(),
 }
 AUDIO = {
-    "collections": {"pinned_local_whisper_accepts_aac_m4a_through_application_import"},
-    "documents": {"pinned_local_whisper_import_retrieval_evidence_restart_and_seek_fallback"},
-    "media": {"real_local_acoustic_challenges_overlap", "real_local_acoustic_challenges_low_noise"},
-    "core": {"real_local_acoustic_challenges_accent", "real_local_acoustic_challenges_partial_sentence"},
+    "package": {"real_local_acoustic_challenges_overlap", "real_local_acoustic_challenges_low_noise"},
+    "collections": {
+        "pinned_local_whisper_accepts_aac_m4a_through_application_import",
+        "real_local_acoustic_challenges_accent",
+    },
+    "core": {
+        "pinned_local_whisper_import_retrieval_evidence_restart_and_seek_fallback",
+        "real_local_acoustic_challenges_partial_sentence",
+    },
 }
 
 
@@ -90,7 +98,7 @@ def main():
     parser.add_argument("lane", choices=SUITES)
     lane = parser.parse_args().lane
     artifacts = build(lane)
-    if lane == "media":
+    if lane == "package":
         startup = next(exe for name, exe in artifacts.values() if name == "background_lifecycle")
         if STARTUP not in cases(startup, "--ignored"):
             raise ValueError("Missing isolated reader startup test")
