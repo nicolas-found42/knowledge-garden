@@ -130,7 +130,7 @@ the target collection or infer an improvement in updates or rebuilds.
 ### Concurrent reader
 
 The [background measurements](bulk-import-concurrent.json) include the wait
-for the same application mutex used by the worker. All runs used the same
+for the same application mutex used by the worker. These four runs used the same
 40 reports, local meaning model and deterministic provider. Each published
 480 supported facts and passed the revision, restart and recovery checks.
 
@@ -139,6 +139,7 @@ for the same application mutex used by the worker. All runs used the same
 | One watch step per lock, inference inside | 79 | 36.96 | 1991 | 2012 |
 | Inference outside, concurrent UI tests | 147 | 43.28 | 384 | 611 |
 | Inference outside, repeat | 168 | 33.21 | 188 | 244 |
+| Single metadata read at bc9f6d3 | 214 | 47.61 | 257 | 332 |
 
 The new worker computes vectors for a fresh text source outside the lock,
 then checks the input digest against current search documents before using
@@ -149,6 +150,36 @@ Its interleaved run took 27.74 s with a 39 ms navigation p95. The shared
 host, different sample counts and concurrent changes limit causal conclusions.
 The reader still waits during file extraction, vector writes, revisions and
 full reconciliations.
+
+### Larger concurrent workload
+
+On the same Mac, the release example also ran with `100 --background`.
+The 538,954-byte corpus published 1,200 facts. The benchmark then changed
+one source, verified the second version and compared the sampled knowledge
+page after reopening and rebuilding from durable files. It also checked
+keyword and local meaning results. The first two runs overlapped other tests and builds.
+The last run used bc9f6d3 after these jobs finished.
+
+| Run | Import, s | Samples | Reader wait p95, ms | Navigation p95, ms | Update, s | Startup, s | Cold rebuild, s | Peak RSS, MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Concurrent builds and tests | 329.89 | 467 | 1129 | 1761 | 44.60 | 30.04 | 91.15 | 684 |
+| Concurrent builds and tests, repeat | 300.98 | 320 | 2440 | 2813 | 40.18 | 21.55 | 38.41 | 676 |
+| Single metadata read at bc9f6d3 | 81.87 | 372 | 227 | 276 | 4.85 | 6.63 | 38.32 | 679 |
+
+The first run's keyword search p95 was 531 ms excluding lock wait. Code
+inspection found that search decoded source metadata twice per matching
+source and indexing decoded it up to three times for preserved text.
+The updated code resolves the asset using the same validated source page
+that supplies its digest. It still checks the path and original bytes.
+
+Keyword search p95 was 65 ms for 100 reports in the last run. Host load
+dropped before that run and rose again during the final 40-report run.
+The 40-report run was slower than the prior 33.21 s repeat. These data
+do not isolate the speedup from the metadata change. Even at 100 reports,
+rebuilding from durable files took over 38 seconds. The measurements do
+not establish the memory or recovery budgets at larger sizes.
+
+### Remaining limits
 
 No accepted result exists yet. Two 60-file runs on a loaded 48 GiB Apple Silicon host
 gave 5.69 and 2.85 sources per second, a 2x spread larger than any effect the workload
