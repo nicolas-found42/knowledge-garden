@@ -4015,7 +4015,9 @@ impl Application {
                 version.semantic_policy_revision = self.semantic_provider.policy_revision();
             }
             self.write_source_page(&mut page)?;
-            if !initial || !self.index_first_text_projection(&page.info, false)? {
+            if text_chunk.is_some() {
+                self.index_text_chunk_progress(&page.info)?;
+            } else if !initial || !self.index_first_text_projection(&page.info, false)? {
                 self.index_page(&page.info)?;
             }
             jobs.push(SemanticJob {

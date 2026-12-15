@@ -311,6 +311,17 @@ fn knowledge_paths(root: &Path) -> Result<Vec<PathBuf>> {
 
 pub(super) fn visit_knowledge_paths(
     root: &Path,
+    visit: impl FnMut(PathBuf) -> Result<()>,
+) -> Result<()> {
+    if !root.join(".recovery/trusted-pages/records").is_dir() {
+        return Ok(());
+    }
+    visit_knowledge_records(root, visit)?;
+    retain_untracked_pages(root)
+}
+
+pub(super) fn visit_knowledge_records(
+    root: &Path,
     mut visit: impl FnMut(PathBuf) -> Result<()>,
 ) -> Result<()> {
     let records = root.join(".recovery/trusted-pages/records");
@@ -337,6 +348,10 @@ pub(super) fn visit_knowledge_paths(
             }
         }
     }
+    Ok(())
+}
+
+pub(super) fn retain_untracked_pages(root: &Path) -> Result<()> {
     let mut directories = vec![root.join("pages")];
     while let Some(directory) = directories.pop() {
         if !directory.is_dir() {

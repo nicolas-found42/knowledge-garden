@@ -272,14 +272,17 @@ pub(super) fn commit_publication_with_removals(
                 .or_else(|| fs::read(&destination).ok()),
         });
     }
+    let manifest = PublicationManifest { entries, removals };
     write_atomic(
         &staging.path().join("manifest.json"),
-        &serde_json::to_vec(&PublicationManifest { entries, removals })?,
+        &serde_json::to_vec(&manifest)?,
     )?;
     sync_directory(staging.path())?;
     let transaction_path = staging.keep();
     sync_directory(&transactions)?;
-    if !apply_publication(root, &transaction_path, fail_after_files)? {
+    // The recoverable journal is durable. Only restart needs to decode its
+    // byte arrays again, which can include the entire previous page.
+    if !apply_manifest(root, &transaction_path, manifest, fail_after_files)? {
         return Err(GardenError::Invalid("Publication is retained for automatic recovery while a page identity is missing or ambiguous.".into()));
     }
     fs::remove_dir_all(transaction_path)?;
@@ -1330,8 +1333,27 @@ fn apply_publication(
     let manifest: PublicationManifest = serde_json::from_reader(std::io::BufReader::new(
         migration_backup::open_nofollow(root, &relative.join("manifest.json"))?,
     ))?;
+    apply_manifest(root, transaction, manifest, fail_after_files)
+}
+
+fn apply_manifest(
+    root: &Path,
+    transaction: &Path,
+    manifest: PublicationManifest,
+    fail_after_files: Option<usize>,
+) -> Result<bool> {
     if fail_after_files == Some(0) {
         return interrupted();
+    }
+    // Visible pages precede their trust records in the manifest. Discover
+    // external saves once, before our own writes can look like untracked edits.
+    if manifest
+        .entries
+        .iter()
+        .any(|entry| entry.destination.starts_with("pages/"))
+        && trusted_pages::active(root)?
+    {
+        trusted_pages::retain_untracked_pages(root)?;
     }
     let mut complete = true;
     let removals = manifest.removals;
@@ -1558,7 +1580,7 @@ fn publication_destination(
         // Two matching identities are already ambiguous. Continue checking
         // trusted records without retaining a path for every page in memory.
         let mut matches = Vec::new();
-        trusted_pages::visit_knowledge_paths(root, |path| {
+        trusted_pages::visit_knowledge_records(root, |path| {
             if matches.len() < 2
                 && read_knowledge_header(&path)
                     .is_ok_and(|candidate| candidate.page_id == header.page_id)

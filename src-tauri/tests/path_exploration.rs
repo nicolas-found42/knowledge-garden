@@ -588,6 +588,11 @@ fn public_path_exploration_returns_reachable_pages_from_an_imported_relationship
         .import_source(&source, AcquisitionMethod::Picker)
         .unwrap();
     app.resume_due_semantic_jobs().unwrap();
+    let recovery = workspace.path().join("collection/.recovery/external-edits");
+    assert!(
+        !recovery.exists() || std::fs::read_dir(recovery).unwrap().next().is_none(),
+        "newly published pages must not be saved as external edits"
+    );
     let processed = app.open_source(&imported.info.source_id).unwrap();
     let maya = processed
         .knowledge_pages
