@@ -246,3 +246,35 @@ fn organization_updates_only_changed_source_memberships_and_rebuilds_without_rew
         .unwrap();
     assert!(affected > 0);
 }
+
+#[test]
+fn incremental_text_import_matches_cold_group_graph_and_search_revisions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("collection");
+    let mut app = Application::open(&root).unwrap();
+    let query = || knowledge_garden::application::PageSearchRequest {
+        query: "violet".into(),
+        ..Default::default()
+    };
+    for n in 0..5 {
+        let file = temp.path().join(format!("garden-{n}.txt"));
+        fs::write(&file, format!("A violet at station {n}")).unwrap();
+        app.import_source(&file, AcquisitionMethod::Picker).unwrap();
+    }
+    let before = app.collection_groups(Default::default()).unwrap();
+    let graph = app.path_graph_revision().unwrap();
+    let pages = app.search_pages(query()).unwrap().pages;
+    assert_eq!(pages.len(), 5);
+    drop(app);
+    fs::remove_dir_all(root.join(".derived")).unwrap();
+    let mut app = Application::open(&root).unwrap();
+    assert_eq!(graph, app.path_graph_revision().unwrap());
+    assert_eq!(
+        before.revision,
+        app.collection_groups(Default::default()).unwrap().revision
+    );
+    assert_eq!(
+        serde_json::to_value(pages).unwrap(),
+        serde_json::to_value(app.search_pages(query()).unwrap().pages).unwrap()
+    );
+}

@@ -1,6 +1,9 @@
 //! Reproducible bulk-import workload for the bounded-import budgets in #33.
 //! It drives only the public Application boundary and prints one JSON record.
-use knowledge_garden::application::{Application, PageSearchRequest};
+use knowledge_garden::application::{
+    collection::{CollectionAxis, CollectionGroupRequest, CollectionMemberRequest},
+    Application, PageSearchMode, PageSearchRequest,
+};
 use knowledge_garden::extraction::LocalExtractor;
 use knowledge_garden::semantic::{
     EntityDraft, EvidenceDraft, FactDraft, KnowledgeDraft, ProviderError, SemanticProvider,
@@ -8,12 +11,17 @@ use knowledge_garden::semantic::{
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::time::Instant;
+
+const FACTS_PER_SOURCE: usize = 12;
 
 /// Deterministic stand-in for remote semantics so throughput measures the
 /// application's own bounded work instead of provider latency.
-struct RecordedWorkloadProvider;
+struct RecordedWorkloadProvider(AtomicUsize);
 
 impl SemanticProvider for RecordedWorkloadProvider {
     fn form_knowledge(&self, text: &str) -> Result<KnowledgeDraft, ProviderError> {
@@ -31,19 +39,34 @@ impl SemanticProvider for RecordedWorkloadProvider {
             offset_basis: None,
             source_location: None,
         };
+        self.0.fetch_add(1, Ordering::Relaxed);
         Ok(KnowledgeDraft {
             entities: vec![EntityDraft {
                 kind: "event".into(),
                 label: quote.into(),
                 evidence: evidence.clone(),
             }],
-            facts: vec![FactDraft {
-                subject: quote.into(),
-                property: "line".into(),
-                value: quote.chars().take(80).collect(),
-                evidence,
-                record_key: None,
-            }],
+            facts: text
+                .lines()
+                .skip(1)
+                .take(FACTS_PER_SOURCE)
+                .enumerate()
+                .map(|(index, line)| {
+                    let start = text.find(line).expect("generated line");
+                    FactDraft {
+                        subject: quote.into(),
+                        property: format!("measurement_{index}"),
+                        value: line.into(),
+                        evidence: EvidenceDraft {
+                            quote: line.into(),
+                            byte_start: start,
+                            byte_end: start + line.len(),
+                            ..evidence.clone()
+                        },
+                        record_key: None,
+                    }
+                })
+                .collect(),
             ..KnowledgeDraft::default()
         })
     }
@@ -75,7 +98,7 @@ fn build_corpus(root: &Path, files: usize) -> Result<u64, Box<dyn std::error::Er
         let lines = match index % 10 {
             0 => 400,
             1..=6 => 40,
-            _ => 4,
+            _ => FACTS_PER_SOURCE,
         };
         let path = root.join(format!("report-{index:06}.txt"));
         let mut body = format!("Bulk report {index}.\n");
@@ -116,11 +139,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let corpus_bytes = build_corpus(&incoming, files)?;
 
-    let mut app = Application::open_with_providers(
-        &collection,
-        Arc::new(RecordedWorkloadProvider),
-        Arc::new(LocalExtractor),
-    )?;
+    let provider = Arc::new(RecordedWorkloadProvider(AtomicUsize::new(0)));
+    let open = || {
+        Application::open_with_providers(&collection, provider.clone(), Arc::new(LocalExtractor))
+    };
+    let mut app = open()?;
     app.watch_directory(&incoming)?;
 
     let import_started = Instant::now();
@@ -129,10 +152,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut searches = Vec::new();
     let mut opens = Vec::new();
     let mut workers = Vec::new();
+    let mut expansions = Vec::new();
+    let mut watch_complete = false;
     loop {
         turns += 1;
         let worker = Instant::now();
-        app.reconcile_watched_directories(4)?;
+        if !watch_complete {
+            app.reconcile_watched_directories(4)?;
+        }
         app.resume_due_semantic_jobs()?;
         let watch = app
             .list_watched_directories()?
@@ -155,7 +182,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             opens.push(open_started.elapsed().as_micros());
             navigation_samples.push(search_started.elapsed().as_micros());
         }
-        if watch.state != "scanning" && watch.processed_files >= files as u64 {
+        let start = Instant::now();
+        let groups = app.collection_groups(CollectionGroupRequest {
+            axis: CollectionAxis::Format,
+            ..Default::default()
+        })?;
+        if let Some(group) = groups.groups.first() {
+            let members = app.collection_members(CollectionMemberRequest {
+                group_id: group.group_id.clone(),
+                revision: Some(groups.revision),
+                offset: 0,
+            })?;
+            if members.items.is_empty() || members.changed {
+                return Err("group changed during expansion".into());
+            }
+            expansions.push(start.elapsed().as_micros());
+        }
+        watch_complete = watch.state != "scanning" && watch.processed_files >= files as u64;
+        if watch_complete && provider.0.load(Ordering::Relaxed) >= files {
             break;
         }
         if turns as usize > files.saturating_mul(2).saturating_add(100) {
@@ -165,18 +209,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let import_elapsed = import_started.elapsed();
 
     let mut sources = 0usize;
+    let mut facts = 0usize;
     let mut offset = 0usize;
     loop {
         let page = app.list_sources(offset)?;
         for summary in &page.sources {
             let source = app.open_source(&summary.source_id)?;
-            if source.info.semantic_state != "complete" || source.knowledge_pages.is_empty() {
+            if source.info.semantic_state != "complete" || source.knowledge_pages.len() != 1 {
                 return Err(format!(
                     "{} failed to publish: {} {:?}",
                     source.info.title, source.info.semantic_state, source.info.semantic_error
                 )
                 .into());
             }
+            let knowledge = app.open_knowledge_page(&source.knowledge_pages[0].page_id)?;
+            let (yaml, _) = knowledge
+                .markdown
+                .trim_start_matches("---\n")
+                .split_once("\n---\n")
+                .ok_or("missing page properties")?;
+            let header: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml)?;
+            let rows = header["facts"].as_sequence().ok_or("missing facts")?;
+            if rows.len() != FACTS_PER_SOURCE
+                || rows.iter().any(|fact| {
+                    fact["supports"][0]["source_id"].as_str() != Some(&summary.source_id)
+                })
+            {
+                return Err("fact count or source support mismatch".into());
+            }
+            facts += rows.len();
         }
         sources += page.sources.len();
         match page.next_offset {
@@ -218,27 +279,95 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut versions = 0usize;
     for _ in 0..files.saturating_add(100) {
         app.reconcile_watched_directories(4)?;
-        versions = app.open_source(&revised_source)?.info.versions_seen.len();
-        if versions >= 2 {
+        app.resume_due_semantic_jobs()?;
+        let current = app.open_source(&revised_source)?;
+        versions = current.info.versions_seen.len();
+        if versions >= 2
+            && current.info.semantic_state == "complete"
+            && current.info.pending_version_id.is_none()
+        {
             break;
         }
     }
     let update_elapsed = update_started.elapsed();
-    if versions < 2 {
+    if versions < 2
+        || app
+            .open_source(&revised_source)?
+            .info
+            .pending_version_id
+            .is_some()
+    {
         return Err("the newer revision was not retained as a second version".into());
     }
 
-    let rebuild_started = Instant::now();
+    let refresh_started = Instant::now();
     app.rebuild_index()?;
-    let rebuild_elapsed = rebuild_started.elapsed();
+    let refresh_elapsed = refresh_started.elapsed();
+    let sample = app.open_source(&revised_source)?;
+    let page_id = sample
+        .knowledge_pages
+        .first()
+        .ok_or("missing published page")?
+        .page_id
+        .clone();
+    let markdown = app.open_knowledge_page(&page_id)?.markdown;
+    drop(app);
+    let started = Instant::now();
+    let app = open()?;
+    let startup = started.elapsed();
+    if app.open_knowledge_page(&page_id)?.markdown != markdown {
+        return Err("normal startup changed sample".into());
+    }
+    drop(app);
+    // This run owns a fresh collection. Move only its caches out of the way.
+    let saved = tempfile::tempdir_in(collection.parent().ok_or("missing collection parent")?)?;
+    fs::rename(collection.join(".derived"), saved.path().join("previous"))?;
+    let started = Instant::now();
+    let mut app = open()?;
+    let cold = started.elapsed();
+    let restored = app.open_source(&revised_source)?;
+    if restored.info.page_id != sample.info.page_id
+        || restored.info.versions_seen.len() != versions
+        || app.open_knowledge_page(&page_id)?.markdown != markdown
+        || app
+            .search_pages(PageSearchRequest {
+                query: "Riverside".into(),
+                ..Default::default()
+            })?
+            .pages
+            .is_empty()
+    {
+        return Err("cold rebuild changed sample or lost keyword search".into());
+    }
+    let meaning_us = if std::env::var_os("KNOWLEDGE_GARDEN_MEANING_ASSETS").is_some() {
+        let started = Instant::now();
+        let results = app.search_pages(PageSearchRequest {
+            query: "Observation 0-0 at Riverside; measurement 0 recorded for the bulk workload."
+                .into(),
+            mode: PageSearchMode::Meaning,
+            ..Default::default()
+        })?;
+        if results.meaning_search_status != "ready" || results.pages.is_empty() {
+            return Err(format!(
+                "meaning search returned {} pages with status {}",
+                results.pages.len(),
+                results.meaning_search_status
+            )
+            .into());
+        }
+        Some(started.elapsed().as_micros())
+    } else {
+        None
+    };
 
-    if opens.is_empty() {
+    if opens.is_empty() || expansions.is_empty() {
         return Err("No searchable page was opened during the workload".into());
     }
     navigation_samples.sort_unstable();
     opens.sort_unstable();
     searches.sort_unstable();
     workers.sort_unstable();
+    expansions.sort_unstable();
     let record = json!({
         "files": files,
         "corpus_bytes": corpus_bytes,
@@ -255,7 +384,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "worker_p50_us": percentile(&workers,50),
         "worker_p95_us": percentile(&workers,95),
         "incremental_update_seconds": update_elapsed.as_secs_f64(),
-        "index_refresh_seconds": rebuild_elapsed.as_secs_f64(),
+        "published_facts_before_update": facts,
+        "synthetic_sources": sources,
+        "index_refresh_seconds": refresh_elapsed.as_secs_f64(),
+        "startup_seconds": startup.as_secs_f64(),
+        "cold_rebuild_seconds": cold.as_secs_f64(),
+        "group_expansion_p95_us": percentile(&expansions,95),
+        "meaning_search_us": meaning_us,
+        "collection_disk_kib": command("du", &["-sk",collection.to_str().ok_or("invalid collection path")?]).split_whitespace().next().and_then(|n|n.parse::<u64>().ok()),
         "peak_rss_bytes": peak_rss_bytes()?,
         "hardware": {
             "model": command("sysctl", &["-n", "hw.model"]),

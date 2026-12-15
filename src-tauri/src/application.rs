@@ -2732,9 +2732,18 @@ impl Application {
             body,
             knowledge_pages: Vec::new(),
         };
-        self.index_acquisition(&page.info.acquisitions[0], &page.info.source_id)?;
-        self.index_version(&page.info.source_id, &digest, &page.info.format)?;
-        self.index_page(&page.info)?;
+        let fresh = !initial_structured_published
+            && is_text_format(&page.info.format)
+            && !self.index.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sources WHERE source_id=?1) OR EXISTS(SELECT 1 FROM source_versions WHERE source_id=?1)",
+                [&page.info.source_id], |row| row.get::<_,bool>(0))?;
+        if fresh {
+            self.index_fresh_source(&page.info)?;
+        } else {
+            self.index_acquisition(&page.info.acquisitions[0], &page.info.source_id)?;
+            self.index_version(&page.info.source_id, &digest, &page.info.format)?;
+            self.index_page(&page.info)?;
+        }
         Ok(page)
     }
 
@@ -9273,6 +9282,26 @@ impl Application {
                 }
             }
         }
+        self.refresh_revisions(&transaction)?;
+        transaction.execute_batch("DROP TABLE rebuild_page_paths;")?;
+        #[cfg(test)]
+        if let Some(hook) = self.before_source_index_commit.take() {
+            hook();
+        }
+        if let Some(stage) = &staged_source_versions {
+            if !self.source_stage_inputs_match(stage)? {
+                return Err(GardenError::Invalid(
+                    "Source versions changed before index publication; retry reconciliation."
+                        .into(),
+                ));
+            }
+        }
+        transaction.commit()?;
+        self.sync_meaning();
+        Ok(())
+    }
+
+    fn refresh_revisions(&self, transaction: &rusqlite::Transaction<'_>) -> Result<()> {
         let graph_revision = {
             let mut digest = Sha256::new();
             {
@@ -9419,32 +9448,48 @@ impl Application {
             }
             hex::encode(digest.finalize())
         };
-        collection::index_revision(&transaction, &graph_revision)?;
+        collection::index_revision(transaction, &graph_revision)?;
         transaction.execute(
             "INSERT INTO relationship_graph_meta(singleton, revision) VALUES (1, ?1) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision",
             [graph_revision],
         )?;
-        transaction
-            .execute_batch("DROP TABLE rebuild_page_paths; DROP TABLE rebuild_support_keys;")?;
-        #[cfg(test)]
-        if let Some(hook) = self.before_source_index_commit.take() {
-            hook();
-        }
-        if let Some(stage) = &staged_source_versions {
-            if !self.source_stage_inputs_match(stage)? {
-                return Err(GardenError::Invalid(
-                    "Source versions changed before index publication; retry reconciliation."
-                        .into(),
-                ));
-            }
-        }
-        transaction.commit()?;
+        transaction.execute_batch("DROP TABLE rebuild_support_keys;")?;
+        Ok(())
+    }
+
+    fn sync_meaning(&mut self) {
         if let Some(meaning) = self.meaning_search.as_mut() {
             match meaning.sync(&self.index) {
                 Ok(()) => self.meaning_search_status = "ready".into(),
                 Err(error) => self.meaning_search_status = format!("incomplete_index: {error}"),
             }
         }
+    }
+
+    // A fresh text bundle has no existing tags, pages or relationships to
+    // retract. Publish just its own rows, preserving the same revision hashes
+    // as cold rebuild. Any prior source or staged extraction uses reconciliation.
+    fn index_fresh_source(&mut self, info: &SourceInfo) -> Result<()> {
+        let transaction = self.index.unchecked_transaction()?;
+        transaction.execute(
+            "INSERT INTO sources(source_id,summary) VALUES(?1,?2)",
+            params![info.source_id, summary_json(info)?],
+        )?;
+        for acquisition in &info.acquisitions {
+            index_acquisition_record(&transaction, acquisition, &info.source_id)?;
+        }
+        for version in &info.versions_seen {
+            transaction.execute(
+                "INSERT INTO source_versions(source_id,source_version_id,format) VALUES (?1,?2,?3)",
+                params![info.source_id, version.source_version_id, version.format],
+            )?;
+        }
+        index_collection_activity(&transaction, info)?;
+        let documents = self.search_documents_for_source(info, &transaction, false)?;
+        write_search_documents(&transaction, &documents)?;
+        self.refresh_revisions(&transaction)?;
+        transaction.commit()?;
+        self.sync_meaning();
         Ok(())
     }
 

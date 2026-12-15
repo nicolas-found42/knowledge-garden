@@ -39,13 +39,36 @@ discards the disposable stores and reopens can measure a cold rebuild.
 ```sh
 cargo build --locked --release --manifest-path src-tauri/Cargo.toml \
   --example bulk_import_workload
-src-tauri/target/release/examples/bulk_import_workload <collection> <corpus> 2000
+base=$(mktemp -d)
+ORT_DISABLE_TELEMETRY=1 \
+KNOWLEDGE_GARDEN_MEANING_ASSETS="$PWD/src-tauri/resources/meaning" \
+src-tauri/target/release/examples/bulk_import_workload "$base/collection" "$base/corpus" 2000
 ```
 
 Use a disposable collection and corpus. The semantic provider is a recorded
 deterministic stub, so the numbers describe the application's own bounded work and not
 provider latency; a live provider result belongs to
 [#34](https://github.com/nicolas-found42/knowledge-garden/issues/34).
+
+The third argument is the number of distinct synthetic reports. Each has one
+event and twelve measured facts with separate supporting lines. A 250000 run
+requires 3000000 facts before updating one report. The workload reads the
+published Markdown through the application and checks each count and supporting
+source ID. A missing or incomplete page fails the run. After a normal restart it
+moves this run's disposable stores aside and checks a rebuilt sample for source
+identity, version count, identical knowledge Markdown and searchable content.
+
+The JSON separates normal startup, cache-free startup, index refresh, group
+expansion, disk KiB and optional post-rebuild meaning search. Running without
+the asset variable reports null for meaning latency. Direct executable runs need
+the same telemetry opt-out as Cargo. Usage excludes helper RSS and includes
+time spent on interleaved reader calls. The harness does not measure actual
+window input delay, cloud refinement or canvas rendering.
+
+Fresh text inputs update their own source, acquisition, activity and search
+records in one transaction. An existing identity or a staged extraction uses
+the full reconciliation path. Revision hashing, semantic publication and
+embedding synchronization still have collection-wide costs.
 
 ## Budgets
 
@@ -61,6 +84,12 @@ series exists, the recorded budgets are these:
   [ADR 0008](../adr/0008-rebuild-derived-stores-through-a-resumable-stage.md).
 
 ## Recorded results
+
+The [six-source pilot](bulk-import-pilot.json) used the release example with
+the local meaning model enabled on a busy 48 GiB Mac. All 72 facts passed the
+support check. Import took 13.97 s, a revision took 1.76 s, normal restart took
+1.75 s and a cold rebuild took 5.13 s. The four interleaved navigation samples
+are insufficient to estimate a user-facing latency distribution.
 
 No accepted result exists yet. Two 60-file runs on a loaded 48 GiB Apple Silicon host
 gave 5.69 and 2.85 sources per second, a 2x spread larger than any effect the workload
