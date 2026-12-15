@@ -386,3 +386,33 @@ fn offline_initial_text_preserves_search_rows_and_rebuilds_to_the_same_status() 
     fs::remove_dir_all(root.join(".derived")).unwrap();
     assert_eq!(before, inspect(&mut Application::open(&root).unwrap()));
 }
+
+#[test]
+fn reading_one_indexed_page_verifies_its_own_baseline_independently() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("collection");
+    let mut app = Application::open_with_semantic_provider(&root, Arc::new(Topics)).unwrap();
+    let input = temp.path().join("fixture.txt");
+    fs::write(&input, "Maya at Riverside #water.").unwrap();
+    let source = app
+        .import_source(&input, AcquisitionMethod::Picker)
+        .unwrap();
+    app.resume_due_semantic_jobs().unwrap();
+    let pages = app
+        .open_source(&source.info.source_id)
+        .unwrap()
+        .knowledge_pages;
+    assert_eq!(pages.len(), 2);
+    let expected = app.open_knowledge_page(&pages[0].page_id).unwrap();
+    let records = root.join(".recovery/trusted-pages/records");
+    let record = records.join(hex::encode(Sha256::digest(pages[1].path.as_bytes())));
+    assert!(record.is_file());
+    fs::write(&record, "invalid trusted record").unwrap();
+    assert_eq!(
+        app.open_knowledge_page(&pages[0].page_id).unwrap().markdown,
+        expected.markdown
+    );
+    assert!(app.open_knowledge_page(&pages[1].page_id).is_err());
+    assert!(app.open_knowledge_page("page-../../unrelated").is_err());
+}

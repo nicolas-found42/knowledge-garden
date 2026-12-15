@@ -2808,17 +2808,60 @@ impl Application {
     pub fn open_knowledge_page(&self, page_id: &str) -> Result<KnowledgePage> {
         self.require_integrity_recovered()?;
         recover_publications(&self.root)?;
-        if !page_id.starts_with("page-")
-            || !page_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        {
+        if !valid_knowledge_id(page_id) {
             return Err(GardenError::Invalid(
                 "Invalid knowledge page identity.".into(),
             ));
         }
+        if trusted_pages::active(&self.root)? {
+            if let Some(path) = self.indexed_reader_path(page_id)? {
+                let page = read_knowledge_page(&path)?;
+                if page.page_id == page_id {
+                    return Ok(page);
+                }
+            }
+        }
         let path = self.knowledge_path(page_id)?;
-        read_knowledge_page(&path)
+        let page = read_knowledge_page(&path)?;
+        if page.page_id != page_id {
+            return Err(GardenError::Invalid(
+                "Knowledge identity changed during opening.".into(),
+            ));
+        }
+        Ok(page)
+    }
+
+    // Only for reading after cutover. The index contains unique identities,
+    // and the reader still verifies the trusted record, digest and header.
+    // Never use this shortcut to decide where a publication can write.
+    fn indexed_reader_path(&self, page_id: &str) -> Result<Option<PathBuf>> {
+        if !valid_knowledge_id(page_id) {
+            return Ok(None);
+        }
+        let indexed: bool = self.index.query_row(
+            "SELECT EXISTS(SELECT 1 FROM knowledge_pages WHERE page_id=?1)",
+            [page_id],
+            |row| row.get(0),
+        )?;
+        let relative = Path::new("pages").join(format!("{page_id}.md"));
+        Ok(
+            (indexed && trusted_pages::has_record(&self.root, &relative))
+                .then(|| self.root.join(relative)),
+        )
+    }
+
+    fn reader_locations(&self, wanted: &HashSet<&str>) -> Result<HashMap<String, Option<PathBuf>>> {
+        if wanted.is_empty() || !trusted_pages::active(&self.root)? {
+            return self.matching_knowledge_paths(wanted);
+        }
+        let mut locations = HashMap::new();
+        for &id in wanted {
+            let Some(path) = self.indexed_reader_path(id)? else {
+                return self.matching_knowledge_paths(wanted);
+            };
+            locations.insert(id.to_owned(), Some(path));
+        }
+        Ok(locations)
     }
 
     fn all_knowledge_candidates(&self) -> Result<Vec<PathBuf>> {
@@ -8975,7 +9018,7 @@ impl Application {
                 .filter(|page| page.page_type != "source" && page.match_location.is_none())
                 .map(|page| page.page_id.as_str())
                 .collect();
-            locations = self.matching_knowledge_paths(&wanted).unwrap_or_default();
+            locations = self.reader_locations(&wanted).unwrap_or_default();
         }
         for page in &mut pages {
             page.tags = self.page_tags(&page.page_id)?;
@@ -11457,6 +11500,13 @@ fn escape_markdown(value: &str) -> String {
         }
     }
     escaped
+}
+
+fn valid_knowledge_id(page_id: &str) -> bool {
+    page_id.starts_with("page-")
+        && page_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 fn read_knowledge_page(path: &Path) -> Result<KnowledgePage> {

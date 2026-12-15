@@ -217,6 +217,10 @@ pub(super) fn read_active_or_original(path: &Path, max: u64) -> Result<Vec<u8>> 
     Ok(bytes)
 }
 
+pub(super) fn has_record(root: &Path, relative: &Path) -> bool {
+    fs::symlink_metadata(record_path(root, relative)).is_ok_and(|entry| entry.is_file())
+}
+
 fn record_path(root: &Path, relative: &Path) -> PathBuf {
     root.join(".recovery/trusted-pages/records")
         .join(hex::encode(Sha256::digest(
