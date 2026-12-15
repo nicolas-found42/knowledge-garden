@@ -560,7 +560,6 @@ fn filtered_search(
     let mut conditions = vec![
         "v.vector_key = ?".to_owned(),
         "p.page_id = v.page_id".to_owned(),
-        "p.doc_kind = 'page'".to_owned(),
     ];
     let mut values = vec![rusqlite::types::Value::Integer(0)];
     if !filters.tags.is_empty() {
@@ -592,8 +591,11 @@ fn filtered_search(
         conditions.push("p.processing_status = ?".into());
         values.push(status.to_owned().into());
     }
+    // USearch calls this predicate for each candidate. The page metadata
+    // contains only current pages and is keyed by page_id. Joining the FTS
+    // table on its UNINDEXED page_id would scan all text on each callback.
     let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM meaning_vectors v, page_search p WHERE {})",
+        "SELECT EXISTS(SELECT 1 FROM meaning_vectors v, query_page_metadata p WHERE {})",
         conditions.join(" AND ")
     );
     let statement = database
@@ -693,7 +695,7 @@ mod tests {
         database
             .execute_batch(
                 "CREATE TABLE meaning_vectors(vector_key INTEGER PRIMARY KEY, page_id TEXT);
-                 CREATE TABLE page_search(page_id TEXT, doc_kind TEXT, event_date TEXT, format TEXT, processing_status TEXT);
+                 CREATE TABLE query_page_metadata(page_id TEXT PRIMARY KEY, event_date TEXT, format TEXT, processing_status TEXT);
                  CREATE TABLE page_tags(page_id TEXT, normalized TEXT);",
             )
             .unwrap();
@@ -717,7 +719,7 @@ mod tests {
                 .unwrap();
             database
                 .execute(
-                    "INSERT INTO page_search(page_id,doc_kind,event_date,format,processing_status) VALUES (?1,'page','2023-10-02','txt','complete')",
+                    "INSERT INTO query_page_metadata(page_id,event_date,format,processing_status) VALUES (?1,'2023-10-02','txt','complete')",
                     [page_id],
                 )
                 .unwrap();
@@ -732,7 +734,7 @@ mod tests {
             .unwrap();
         database
             .execute(
-                "INSERT INTO page_search(page_id,doc_kind,event_date,format,processing_status) VALUES ('page-eligible','page','2024-05-18','txt','complete')",
+                "INSERT INTO query_page_metadata(page_id,event_date,format,processing_status) VALUES ('page-eligible','2024-05-18','txt','complete')",
                 [],
             )
             .unwrap();

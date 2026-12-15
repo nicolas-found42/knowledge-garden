@@ -813,6 +813,9 @@ fn initialize_collection_index(index: &Connection) -> Result<()> {
              );",
         )?;
     index.execute_batch(boolean::SCHEMA)?;
+    index.execute_batch(
+        "CREATE INDEX IF NOT EXISTS query_page_format ON query_page_metadata(format);",
+    )?;
     Ok(())
 }
 
@@ -8874,7 +8877,11 @@ impl Application {
                 where_parts.push("0 = 1".into());
             } else {
                 let placeholders = vec!["?"; meaning_ranked.len()].join(", ");
-                where_parts.push(format!("page_search.page_id IN ({placeholders})"));
+                // FTS5 can seek by rowid. Filtering its unindexed page_id
+                // column instead would read every page for a bounded result.
+                where_parts.push(format!(
+                    "page_search.rowid IN (SELECT fts_rowid FROM search_rowids WHERE page_id IN ({placeholders}))"
+                ));
                 values.extend(
                     meaning_ranked
                         .iter()
@@ -8987,6 +8994,10 @@ impl Application {
                 .transpose()
                 .map_err(|error| GardenError::Invalid(error.to_string()))?;
             let meaning_score = meaning_scores.get(&page_id).copied();
+            // A stale row mapping must never substitute an unrelated page.
+            if meaning_mode && meaning_score.is_none() {
+                continue;
+            }
             pages.push(PageResult {
                 page_id,
                 source_id: source_id.clone(),
@@ -9066,9 +9077,17 @@ impl Application {
             let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
+        // Seek from one distinct format to the next using the covering
+        // index. DISTINCT would still walk every page on every keystroke.
         let available_formats = {
             let mut statement = self.index.prepare(
-                "SELECT DISTINCT format FROM page_search WHERE format != '' ORDER BY format",
+                "WITH RECURSIVE formats(value) AS (
+                    SELECT MIN(format) FROM query_page_metadata WHERE format > ''
+                    UNION ALL
+                    SELECT (SELECT MIN(format) FROM query_page_metadata WHERE format > value)
+                    FROM formats WHERE value IS NOT NULL
+                )
+                SELECT value FROM formats WHERE value IS NOT NULL ORDER BY value",
             )?;
             let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -14066,4 +14085,25 @@ mod work_scan_tests {
             .unwrap()
             .is_some());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn search_lists_distinct_formats_from_current_pages_after_rebuild() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = Application::open(temp.path().join("collection")).unwrap();
+    let formats = |app: &mut Application| {
+        app.search_pages(PageSearchRequest::default())
+            .unwrap()
+            .available_formats
+    };
+    assert!(formats(&mut app).is_empty());
+    for name in ["second.txt", "first.md", "third.txt"] {
+        let file = temp.path().join(name);
+        fs::write(&file, format!("Paddling report in {name}")).unwrap();
+        app.import_source(&file, AcquisitionMethod::Picker).unwrap();
+    }
+    assert_eq!(formats(&mut app), ["md", "txt"]);
+    app.rebuild_index().unwrap();
+    assert_eq!(formats(&mut app), ["md", "txt"]);
 }
