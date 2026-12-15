@@ -59,7 +59,7 @@ jobs:
       fail-fast: false
       matrix:
         lane: [package, collections, documents, media, core]
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 60
     env:
       # Keep native compilation within the standard hosted runner's memory.
@@ -83,6 +83,7 @@ jobs:
           system_profiler SPDisplaysDataType
           xcrun swiftc --version
           cmake --version
+          echo "KG_CI_SWIFT_DIR=$(mktemp -d "$RUNNER_TEMP/swift.XXXXXX")" >> "$GITHUB_ENV"
       - if: matrix.lane == 'package'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -130,13 +131,18 @@ jobs:
           meaning=$!
           ./src-tauri/scripts/provision-audio-assets.sh
           wait "$meaning"
+      # The test binaries use the verified models under CARGO_MANIFEST_DIR.
+      # Avoid copying 2 GiB into target/debug on every non-bundle invocation.
       - name: Lint Rust
         if: matrix.lane == 'package'
         id: rust-lint
+        env:
+          TAURI_CONFIG: &test-config '{"bundle":{"resources":{"resources/audio/*":null,"resources/meaning/*":null}}}'
         run: npm run check:rust
       - name: Test Rust and native integrations
         if: matrix.lane != 'package'
         env:
+          TAURI_CONFIG: *test-config
           LANE: ${{ matrix.lane }}
         run: |
           # Only format a freshly allocated RAM device on this disposable runner.
@@ -149,6 +155,8 @@ jobs:
           KG_TEST_TMPDIR=/Volumes/KGTests/tmp python3 scripts/ci-native-tests.py "$LANE"
       - name: Test frontend against native application driver
         if: matrix.lane == 'package'
+        env:
+          TAURI_CONFIG: *test-config
         run: npm run test:ui:integration
       - name: Build app bundle
         if: matrix.lane == 'package'

@@ -37,6 +37,27 @@ fn copy_if_changed(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> s
     Ok(())
 }
 
+fn swift_helper(out: &Path, name: &str, args: &[&str]) {
+    let target = out.join(name);
+    // The CI package job compiles the same checkout with three Cargo profiles
+    // and feature selections. Share only within its fresh, job-local directory.
+    let shared = env::var_os("KG_CI_SWIFT_DIR").map(|path| PathBuf::from(path).join(name));
+    if let Some(existing) = shared.as_ref().filter(|path| path.is_file()) {
+        copy_if_changed(existing, target).expect("copy job-local Swift helper");
+        return;
+    }
+    let status = Command::new("/usr/bin/swiftc")
+        .args(args)
+        .arg("-o")
+        .arg(&target)
+        .status()
+        .expect("The native helpers require the macOS Swift compiler at build time");
+    assert!(status.success(), "Failed to compile {name}");
+    if let Some(path) = shared {
+        copy_if_changed(target, path).expect("save job-local Swift helper");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=native/media.swift");
     println!("cargo:rerun-if-changed=native/photo.swift");
@@ -68,9 +89,11 @@ fn main() {
             "cargo:rustc-env=KG_WHISPER_HELPER_BIN={}",
             whisper_helper.display()
         );
-        let helper = out.join("media-helper");
-        let status = Command::new("/usr/bin/swiftc")
-            .args([
+        println!("cargo:rerun-if-env-changed=KG_CI_SWIFT_DIR");
+        swift_helper(
+            &out,
+            "media-helper",
+            &[
                 "-parse-as-library",
                 "-O",
                 "-framework",
@@ -78,31 +101,17 @@ fn main() {
                 "-framework",
                 "Speech",
                 "native/media.swift",
-                "-o",
-            ])
-            .arg(&helper)
-            .status()
-            .expect("Swift compiler must be available to build the macOS media helper");
-        assert!(status.success(), "native media helper compilation failed");
-        println!("cargo:rustc-env=KG_MEDIA_HELPER_BIN={}", helper.display());
-        let photo_helper = out.join("photo-helper");
-        let photo_status = Command::new("/usr/bin/swiftc")
-            .args(["-O", "native/photo.swift", "-o"])
-            .arg(photo_helper)
-            .status()
-            .expect("The native photo helper requires the macOS Swift compiler at build time.");
-        assert!(
-            photo_status.success(),
-            "Native photo helper compilation failed."
+            ],
         );
-        let pdf_status = Command::new("/usr/bin/swiftc")
-            .args(["-O", "-framework", "PDFKit", "native/pdf.swift", "-o"])
-            .arg(out.join("pdf-helper"))
-            .status()
-            .expect("The native PDF helper requires the macOS Swift compiler at build time.");
-        assert!(
-            pdf_status.success(),
-            "Native PDF helper compilation failed."
+        println!(
+            "cargo:rustc-env=KG_MEDIA_HELPER_BIN={}",
+            out.join("media-helper").display()
+        );
+        swift_helper(&out, "photo-helper", &["-O", "native/photo.swift"]);
+        swift_helper(
+            &out,
+            "pdf-helper",
+            &["-O", "-framework", "PDFKit", "native/pdf.swift"],
         );
     }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

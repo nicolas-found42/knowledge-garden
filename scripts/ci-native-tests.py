@@ -75,10 +75,13 @@ def cases(exe, *args):
             if line.endswith(": test")}
 
 
-def run(exe, *args):
+def run(exe, *args, use_scratch=True):
     print(f"Running {Path(exe).name} {' '.join(args)}", flush=True)
     start = time.monotonic()
-    subprocess.run([exe, *args], cwd=ROOT, check=True)
+    env = os.environ.copy()
+    if use_scratch and "KG_TEST_TMPDIR" in env:
+        env["TMPDIR"] = env["KG_TEST_TMPDIR"]
+    subprocess.run([exe, *args], cwd=ROOT, env=env, check=True)
     print(f"{Path(exe).name} completed in {time.monotonic() - start:.1f}s", flush=True)
 
 
@@ -91,17 +94,15 @@ def main():
         startup = next(exe for name, exe in artifacts.values() if name == "background_lifecycle")
         if STARTUP not in cases(startup, "--ignored"):
             raise ValueError("Missing isolated reader startup test")
-        run(startup, "--ignored", "--exact", "--nocapture", STARTUP)
-    # Measure startup on the runner's normal filesystem. Only disposable
-    # test collections use the RAM volume, never Cargo or the packaged app.
-    if directory := os.environ.get("KG_TEST_TMPDIR"):
-        os.environ["TMPDIR"] = directory
+        run(startup, "--ignored", "--exact", "--nocapture", STARTUP, use_scratch=False)
     for name, exe in sorted(artifacts.values()):
         if name == "audio_workflow":
             selected = partition(cases(exe), AUDIO)[lane]
             run(exe, "--test-threads=1", "--exact", *sorted(selected))
         else:
-            run(exe)
+            # hdiutil cannot attach the watched-directory fixture underneath
+            # another mounted disk image. Use the runner's actual filesystem.
+            run(exe, use_scratch=name != "watched_directories")
 
 
 if __name__ == "__main__":
