@@ -170,10 +170,21 @@ impl MeaningSearch {
     /// The dirty marker protects process-interruption recovery; directory-entry
     /// power-loss guarantees depend on the target filesystem and platform.
     pub fn sync(&mut self, database: &Connection) -> Result<(), String> {
+        self.sync_from(database, None)
+    }
+
+    /// A first import appends search documents, possibly rewriting its source
+    /// row. Updates that can withdraw a page must request a full reconciliation.
+    pub(crate) fn sync_from(
+        &mut self,
+        database: &Connection,
+        first_new_row: Option<i64>,
+    ) -> Result<(), String> {
         // The vector file and SQLite lookup table cannot be committed atomically
         // together. Leave a durable marker until both have been saved so startup
         // can discard and rebuild either side after an interrupted sync.
-        let mut rebuild_required = self.needs_rebuild;
+        let mut rebuild_required =
+            self.needs_rebuild || self.index_path.with_extension("dirty").exists();
         self.needs_rebuild = true;
         self.write_dirty_marker()?;
         database
@@ -202,6 +213,12 @@ impl MeaningSearch {
                 }
             }
         };
+        // Keep the dirty marker through both commits. A process exit at any
+        // point forces a complete rebuild on the next open.
+        let metadata = database
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        let first_new_row = first_new_row.filter(|_| !rebuild_required);
         if rebuild_required {
             database
                 .execute("DELETE FROM meaning_vectors", [])
@@ -210,10 +227,10 @@ impl MeaningSearch {
                 })?;
         }
         let mut statement = database.prepare(
-            "SELECT page_id, title, kind, content FROM page_search WHERE doc_kind='page' ORDER BY page_id"
+            "SELECT page_id, title, kind, content FROM page_search WHERE rowid>=?1 AND doc_kind='page' ORDER BY page_id"
         ).map_err(|error| format!("Could not read current pages for meaning indexing: {error}"))?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([first_new_row.unwrap_or(i64::MIN)], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -271,10 +288,16 @@ impl MeaningSearch {
             }
         }
 
-        {
-            let mut query = database.prepare(
-                "SELECT v.vector_key FROM meaning_vectors v LEFT JOIN page_search p ON p.page_id=v.page_id AND p.doc_kind='page' WHERE p.page_id IS NULL"
-            ).map_err(|error| error.to_string())?;
+        drop(statement);
+        if first_new_row.is_none() {
+            // Materialize the live IDs once. An equality join against an
+            // unindexed FTS column can rescan every page for every vector.
+            let mut query = database
+                .prepare(
+                    "SELECT vector_key FROM meaning_vectors WHERE page_id NOT IN
+                 (SELECT page_id FROM page_search WHERE doc_kind='page')",
+                )
+                .map_err(|error| error.to_string())?;
             let rows = query
                 .query_map([], |row| row.get::<_, i64>(0))
                 .map_err(|error| error.to_string())?;
@@ -282,10 +305,11 @@ impl MeaningSearch {
                 let key = row.map_err(|error| error.to_string())?;
                 let _ = index.remove(key as u64);
             }
+            database.execute(
+                "DELETE FROM meaning_vectors WHERE page_id NOT IN (SELECT page_id FROM page_search WHERE doc_kind='page')", [],
+            ).map_err(|error| error.to_string())?;
         }
-        database.execute(
-            "DELETE FROM meaning_vectors WHERE page_id NOT IN (SELECT page_id FROM page_search WHERE doc_kind='page')", [],
-        ).map_err(|error| error.to_string())?;
+        metadata.commit().map_err(|error| error.to_string())?;
         index
             .save(&self.index_path.to_string_lossy())
             .map_err(|error| format!("Could not save the local meaning index: {error}"))?;

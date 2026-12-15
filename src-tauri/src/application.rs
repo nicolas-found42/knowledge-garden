@@ -2856,6 +2856,53 @@ impl Application {
         Ok(paths)
     }
 
+    fn matching_knowledge_paths(
+        &self,
+        wanted: &HashSet<&str>,
+    ) -> Result<HashMap<String, Option<PathBuf>>> {
+        let mut paths = HashMap::new();
+        if !wanted.is_empty() {
+            for path in self.all_knowledge_candidates()? {
+                let Ok(header) = read_knowledge_header(&path) else {
+                    continue;
+                };
+                if wanted.contains(header.page_id.as_str()) {
+                    paths
+                        .entry(header.page_id)
+                        .and_modify(|existing| *existing = None)
+                        .or_insert(Some(path));
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    fn publication_paths(
+        &self,
+        ids: impl Iterator<Item = String>,
+    ) -> Result<HashMap<String, PathBuf>> {
+        let ids = ids.collect::<Vec<_>>();
+        let mut paths = self.matching_knowledge_paths(&ids.iter().map(String::as_str).collect())?;
+        ids.into_iter().map(|id| {
+            let path = match paths.remove(&id) {
+                Some(Some(path)) => path,
+                Some(None) => return Err(GardenError::Invalid(format!(
+                    "Knowledge identity {id} is ambiguous; original files remain preserved."
+                ))),
+                None => {
+                    let canonical = self.root.join("pages").join(format!("{id}.md"));
+                    if canonical.try_exists()? {
+                        return Err(GardenError::Invalid(format!(
+                            "Knowledge identity {id} is malformed or ambiguous; original files remain preserved."
+                        )));
+                    }
+                    canonical
+                }
+            };
+            Ok((id, path))
+        }).collect()
+    }
+
     fn knowledge_path(&self, page_id: &str) -> Result<PathBuf> {
         for path in self.knowledge_paths()? {
             if read_knowledge_header(&path)?.page_id == page_id {
@@ -3925,7 +3972,9 @@ impl Application {
                 version.semantic_policy_revision = self.semantic_provider.policy_revision();
             }
             self.write_source_page(&mut page)?;
-            self.index_page(&page.info)?;
+            if !initial || !self.index_first_text_projection(&page.info, false)? {
+                self.index_page(&page.info)?;
+            }
             jobs.push(SemanticJob {
                 source_id,
                 source_version_id,
@@ -4722,21 +4771,15 @@ impl Application {
             let markdown = serialize_page(&page.info, &page.body)?;
             self.staged_publication
                 .push((self.page_path(&page.info.source_id)?, markdown.into_bytes()));
-            let sources_root = self.root.join("sources");
-            let changed_source_ids = self
-                .staged_publication
-                .iter()
-                .filter_map(|(path, _)| {
-                    if path.file_name()?.to_str()? != "index.md" || !path.starts_with(&sources_root)
-                    {
-                        return None;
-                    }
-                    path.parent()?
-                        .file_name()?
-                        .to_str()
-                        .map(|digest| format!("source-{digest}"))
-                })
-                .collect::<std::collections::HashSet<_>>();
+            // A first publication can add its own pages without retracting
+            // anything. Any shared, moved or replaced record needs reconciliation.
+            let first_publication = initial
+                && self.staged_publication.len() == page.info.knowledge_pages.len() + 1
+                && self.staged_publication.iter().all(|(path, _)| {
+                    path == &source_path
+                        || (path.parent() == Some(self.root.join("pages").as_path())
+                            && !path.exists())
+                });
             let files = std::mem::take(&mut self.staged_publication);
             let fail_after = self.fail_after_publication_files.take();
             let bases = self
@@ -4746,12 +4789,11 @@ impl Application {
                 .unwrap_or_default();
             let originals = std::mem::take(&mut self.staged_originals);
             commit_publication_with_originals(&self.root, files, originals, &bases, fail_after)?;
-            for source_id in changed_source_ids {
-                let indexed = read_page(&self.page_path(&source_id)?)?;
-                self.index_page(&indexed.info)?;
+            if first_publication && self.index_first_text_projection(&page.info, true)? {
+                return Ok(());
             }
         }
-        self.publication_bases.borrow_mut().take();
+        // A full reconciliation covers every changed source in this commit.
         self.index_page(&page.info)?;
         Ok(())
     }
@@ -5969,13 +6011,14 @@ impl Application {
             .iter()
             .map(|(_, page, _)| (page.page_id.clone(), page.title.clone()))
             .collect::<std::collections::HashMap<_, _>>();
+        let destinations = self.publication_paths(contents.keys().cloned())?;
         for (page_id, markdown) in &mut contents {
-            let path = self.knowledge_path(page_id)?;
+            let path = &destinations[page_id];
             let mut header = parse_knowledge_header(markdown)?;
             if path.exists() {
-                let mut old = read_knowledge_header(&path)?;
+                let mut old = read_knowledge_header(path)?;
                 ensure_legacy_supports(&mut old);
-                self.capture_manual_fact_corrections(&mut old, &path)?;
+                self.capture_manual_fact_corrections(&mut old, path)?;
                 let replaced_sources = self.replacement_sources(&old, source)?;
                 foreign_replacement_sources.extend(
                     replaced_sources
@@ -5998,7 +6041,16 @@ impl Application {
                 header.owner_metadata = old.owner_metadata;
                 header.external_edit_status = old.external_edit_status;
             }
-            *markdown = self.render_knowledge_page(header, &draft_labels)?;
+            let needs_labels = header.relationships.iter().any(|rel| {
+                !draft_labels.contains_key(&rel.from_page_id)
+                    || !draft_labels.contains_key(&rel.to_page_id)
+            });
+            let labels = if needs_labels {
+                self.knowledge_page_labels()?
+            } else {
+                HashMap::new()
+            };
+            *markdown = self.render_knowledge_page_at(header, &draft_labels, &labels, path)?;
         }
         // A replacement can remove an old source's relationship to a scoped
         // person page that is not itself in the incoming draft. Reconcile those
@@ -6091,9 +6143,19 @@ impl Application {
             self.staged_publication
                 .push((path, replaced_source.markdown.into_bytes()));
         }
+        // Revalidate moves during rendering once for the entire publication.
+        let mut final_paths = self.publication_paths(contents.keys().cloned())?;
         for (page_id, markdown) in contents {
-            self.staged_publication
-                .push((self.knowledge_path(&page_id)?, markdown.into_bytes()));
+            let path = final_paths.remove(&page_id).expect("validated destination");
+            if destinations
+                .get(&page_id)
+                .is_some_and(|prior| *prior != path)
+            {
+                return Err(GardenError::Invalid(
+                    "A page moved during publication; retry reconciliation.".into(),
+                ));
+            }
+            self.staged_publication.push((path, markdown.into_bytes()));
         }
         for tag in &draft.tags {
             let _ = page_for(&tag.subject)?;
@@ -6730,6 +6792,12 @@ impl Application {
         &self,
         supports: &'a [SupportRecord],
     ) -> Result<Option<&'a SupportRecord>> {
+        if let [only] = supports {
+            if !only.source_id.is_empty() {
+                self.source_dir(&only.source_id)?;
+            }
+            return Ok(Some(only));
+        }
         let mut ranked = supports
             .iter()
             .map(|support| {
@@ -7077,11 +7145,34 @@ impl Application {
         additional_labels: &std::collections::HashMap<String, String>,
         labels: &std::collections::HashMap<String, String>,
     ) -> Result<String> {
+        let path = self.knowledge_path(&header.page_id)?;
+        self.render_knowledge_page_at(header, additional_labels, labels, &path)
+    }
+
+    fn render_knowledge_page_at(
+        &self,
+        header: KnowledgePageHeader,
+        additional_labels: &HashMap<String, String>,
+        labels: &HashMap<String, String>,
+        path: &Path,
+    ) -> Result<String> {
+        // Facts on a page often share one supporting original. Resolve that
+        // version once per render, never across edits or publication attempts.
+        let mut links = HashMap::new();
+        let mut link_for = |support: &SupportRecord| -> Result<(String, String)> {
+            let key = (support.source_id.clone(), support.source_version_id.clone());
+            if let Some(pair) = links.get(&key) {
+                return Ok(Clone::clone(pair));
+            }
+            let pair = self.support_links(support)?;
+            links.insert(key, pair.clone());
+            Ok(pair)
+        };
         let mut body = format!("# {}\n\n## Facts\n", escape_heading(&header.title));
         for fact in &header.facts {
             let support = self.latest_support(&fact.supports)?;
             let (source_link, original_link) = support
-                .map(|support| self.support_links(support))
+                .map(&mut link_for)
                 .transpose()?
                 .unwrap_or_else(|| ("unavailable".into(), "unavailable".into()));
             let evidence = support
@@ -7165,7 +7256,7 @@ impl Application {
         for rel in &header.relationships {
             let support = self.latest_support(&rel.supports)?;
             let (source_link, original_link) = support
-                .map(|support| self.support_links(support))
+                .map(&mut link_for)
                 .transpose()?
                 .unwrap_or_else(|| ("unavailable".into(), "unavailable".into()));
             let evidence = support
@@ -7242,7 +7333,6 @@ impl Application {
             }
         }
         let canonical = format!("pages/{}.md", header.page_id);
-        let path = self.knowledge_path(&header.page_id)?;
         let actual = path.strip_prefix(&self.root).unwrap().to_string_lossy();
         body = reconciliation::rebase_links(&canonical, &actual, &body);
         let yaml = serde_yaml_ng::to_string(&header)?;
@@ -8885,21 +8975,7 @@ impl Application {
                 .filter(|page| page.page_type != "source" && page.match_location.is_none())
                 .map(|page| page.page_id.as_str())
                 .collect();
-            if !wanted.is_empty() {
-                if let Ok(candidates) = self.all_knowledge_candidates() {
-                    for path in candidates {
-                        let Ok(header) = read_knowledge_header(&path) else {
-                            continue;
-                        };
-                        if wanted.contains(header.page_id.as_str()) {
-                            locations
-                                .entry(header.page_id)
-                                .and_modify(|existing| *existing = None)
-                                .or_insert(Some(path));
-                        }
-                    }
-                }
-            }
+            locations = self.matching_knowledge_paths(&wanted).unwrap_or_default();
         }
         for page in &mut pages {
             page.tags = self.page_tags(&page.page_id)?;
@@ -9247,66 +9323,7 @@ impl Application {
                         }],
                     )?;
                 }
-                let reasoning = header.kind == "reasoning_event"
-                    || header
-                        .facts
-                        .iter()
-                        .any(|f| f.property == "message_intent" && f.value == "recorded_decision");
-                if header.kind == "event" || reasoning {
-                    let mut entry = self.event_timeline_entry(&header);
-                    if entry
-                        .support
-                        .as_ref()
-                        .is_some_and(|support| self.open_source(&support.source_id).is_err())
-                    {
-                        entry.support = None;
-                    }
-                    let meaning = if reasoning {
-                        "reasoning_event"
-                    } else {
-                        "source_event"
-                    };
-                    transaction.execute("INSERT INTO timeline_entries(entry_id,date_meaning,date_start,date_end,entry) VALUES (?1,?2,?3,?4,?5)",params![entry.entry_id,meaning,entry.date_start,entry.date_end,serde_json::to_string(&entry)?])?;
-                }
-                transaction.execute(
-                    "INSERT OR REPLACE INTO knowledge_pages(page_id, title, kind) VALUES (?1, ?2, ?3)",
-                    params![header.page_id, header.title, header.kind],
-                )?;
-                for relationship in &header.relationships {
-                    let mut relationship = relationship.clone();
-                    if relationship.supports.is_empty() {
-                        relationship.supports.push(SupportRecord {
-                            source_id: header.source_id.clone(),
-                            source_version_id: "legacy".into(),
-                            value: relationship.kind.clone(),
-                            qualifier: relationship.qualifier.clone(),
-                            origin: relationship.origin.clone(),
-                            evidence: relationship.evidence.clone(),
-                        });
-                    }
-                    relationship.supports.sort_by(|left, right| {
-                        (
-                            &left.source_id,
-                            &left.source_version_id,
-                            &left.value,
-                            left.evidence.byte_start,
-                            left.evidence.byte_end,
-                        )
-                            .cmp(&(
-                                &right.source_id,
-                                &right.source_version_id,
-                                &right.value,
-                                right.evidence.byte_start,
-                                right.evidence.byte_end,
-                            ))
-                    });
-                    let serialized = serde_json::to_string(&relationship)?;
-                    transaction.execute(
-                        "INSERT INTO relationship_edges(relationship_id, from_page_id, to_page_id, relationship_json) VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT(relationship_id) DO UPDATE SET relationship_json=MIN(relationship_edges.relationship_json, excluded.relationship_json)",
-                        params![relationship.relationship_id, relationship.from_page_id, relationship.to_page_id, serialized],
-                    )?;
-                }
+                self.index_knowledge_header(&transaction, &header)?;
             }
         }
         self.refresh_revisions(&transaction)?;
@@ -9324,8 +9341,154 @@ impl Application {
             }
         }
         transaction.commit()?;
-        self.sync_meaning();
+        self.sync_meaning(None);
         Ok(())
+    }
+
+    fn index_knowledge_header(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        header: &KnowledgePageHeader,
+    ) -> Result<()> {
+        let reasoning = header.kind == "reasoning_event"
+            || header
+                .facts
+                .iter()
+                .any(|f| f.property == "message_intent" && f.value == "recorded_decision");
+        if header.kind == "event" || reasoning {
+            let mut entry = self.event_timeline_entry(header);
+            if entry
+                .support
+                .as_ref()
+                .is_some_and(|support| self.open_source(&support.source_id).is_err())
+            {
+                entry.support = None;
+            }
+            let meaning = if reasoning {
+                "reasoning_event"
+            } else {
+                "source_event"
+            };
+            transaction.execute("INSERT INTO timeline_entries(entry_id,date_meaning,date_start,date_end,entry) VALUES (?1,?2,?3,?4,?5)",params![entry.entry_id,meaning,entry.date_start,entry.date_end,serde_json::to_string(&entry)?])?;
+        }
+        transaction.execute(
+            "INSERT OR REPLACE INTO knowledge_pages(page_id, title, kind) VALUES (?1, ?2, ?3)",
+            params![header.page_id, header.title, header.kind],
+        )?;
+        for relationship in &header.relationships {
+            let mut relationship = relationship.clone();
+            if relationship.supports.is_empty() {
+                relationship.supports.push(SupportRecord {
+                    source_id: header.source_id.clone(),
+                    source_version_id: "legacy".into(),
+                    value: relationship.kind.clone(),
+                    qualifier: relationship.qualifier.clone(),
+                    origin: relationship.origin.clone(),
+                    evidence: relationship.evidence.clone(),
+                });
+            }
+            relationship.supports.sort_by(|left, right| {
+                (
+                    &left.source_id,
+                    &left.source_version_id,
+                    &left.value,
+                    left.evidence.byte_start,
+                    left.evidence.byte_end,
+                )
+                    .cmp(&(
+                        &right.source_id,
+                        &right.source_version_id,
+                        &right.value,
+                        right.evidence.byte_start,
+                        right.evidence.byte_end,
+                    ))
+            });
+            let serialized = serde_json::to_string(&relationship)?;
+            transaction.execute(
+                        "INSERT INTO relationship_edges(relationship_id, from_page_id, to_page_id, relationship_json) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(relationship_id) DO UPDATE SET relationship_json=MIN(relationship_edges.relationship_json, excluded.relationship_json)",
+                        params![relationship.relationship_id, relationship.from_page_id, relationship.to_page_id, serialized],
+                    )?;
+        }
+        Ok(())
+    }
+
+    // Only an unshared, single-version text source can use this path.
+    // A lease changes status but leaves embedding inputs unchanged. A first
+    // publication also adds pages, tags, dates and relationship evidence.
+    fn index_first_text_projection(&mut self, info: &SourceInfo, publishing: bool) -> Result<bool> {
+        if !is_text_format(&info.format)
+            || info.extraction != ExtractionState::TextPreserved
+            || info.versions_seen.len() != 1
+            || (!publishing && !info.knowledge_pages.is_empty())
+            || self.migration_import
+        {
+            return Ok(false);
+        }
+        let transaction = self.index.unchecked_transaction()?;
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sources WHERE source_id=?1 AND summary=?2)
+             AND EXISTS(SELECT 1 FROM query_page_metadata WHERE page_id=?3 AND source_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM collection_source_pages WHERE source_id=?1)",
+            params![info.source_id, summary_json(info)?, info.page_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        let mut first_new_row = None;
+        if !publishing {
+            let status = processing_status(info);
+            let changed = transaction.execute(
+                "UPDATE page_search SET processing_status=?1 WHERE page_id=?2 AND source_id=?3 AND processing_status='pending'",
+                params![status, info.page_id, info.source_id],
+            )?;
+            if changed != 1 {
+                return Ok(false);
+            }
+            transaction.execute(
+                "UPDATE query_page_metadata SET processing_status=?1 WHERE page_id=?2",
+                params![status, info.page_id],
+            )?;
+        } else {
+            transaction.execute_batch("CREATE TEMP TABLE rebuild_page_paths(page_id TEXT PRIMARY KEY, path TEXT NOT NULL);")?;
+            for page in &info.knowledge_pages {
+                let path = self.root.join("pages").join(format!("{}.md", page.page_id));
+                let Some(text) = path.to_str() else {
+                    return Ok(false);
+                };
+                if transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM knowledge_pages WHERE page_id=?1)",
+                    [&page.page_id],
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    return Ok(false);
+                }
+                let header = read_knowledge_header(&path)?;
+                if header.page_id != page.page_id || header.source_id != info.source_id {
+                    return Ok(false);
+                }
+                transaction.execute(
+                    "INSERT INTO rebuild_page_paths VALUES(?1,?2)",
+                    params![page.page_id, text],
+                )?;
+                self.index_knowledge_header(&transaction, &header)?;
+            }
+            let documents = self.search_documents_for_source(info, &transaction, false)?;
+            if documents.len() != info.knowledge_pages.len() + 1 {
+                return Ok(false);
+            }
+            transaction.execute_batch("DROP TABLE rebuild_page_paths;")?;
+            transaction.execute("DELETE FROM page_search WHERE page_id=?1", [&info.page_id])?;
+            collection::index_source(&transaction, info)?;
+            first_new_row = write_search_documents(&transaction, &documents)?;
+        }
+        self.refresh_revisions(&transaction)?;
+        transaction.commit()?;
+        if publishing {
+            self.sync_meaning(first_new_row);
+        }
+        Ok(true)
     }
 
     fn refresh_revisions(&self, transaction: &rusqlite::Transaction<'_>) -> Result<()> {
@@ -9484,9 +9647,9 @@ impl Application {
         Ok(())
     }
 
-    fn sync_meaning(&mut self) {
+    fn sync_meaning(&mut self, first_new_row: Option<i64>) {
         if let Some(meaning) = self.meaning_search.as_mut() {
-            match meaning.sync(&self.index) {
+            match meaning.sync_from(&self.index, first_new_row) {
                 Ok(()) => self.meaning_search_status = "ready".into(),
                 Err(error) => self.meaning_search_status = format!("incomplete_index: {error}"),
             }
@@ -9513,10 +9676,10 @@ impl Application {
         }
         index_collection_activity(&transaction, info)?;
         let documents = self.search_documents_for_source(info, &transaction, false)?;
-        write_search_documents(&transaction, &documents)?;
+        let first_new_row = write_search_documents(&transaction, &documents)?;
         self.refresh_revisions(&transaction)?;
         transaction.commit()?;
-        self.sync_meaning();
+        self.sync_meaning(first_new_row);
         Ok(())
     }
 
@@ -10118,7 +10281,8 @@ fn normalized_visit_count(value: &str) -> Option<u64> {
 fn write_search_documents(
     transaction: &rusqlite::Transaction<'_>,
     documents: &[SearchDocument],
-) -> Result<()> {
+) -> Result<Option<i64>> {
+    let mut first_row = None;
     for document in documents {
         transaction.execute(
             "INSERT OR REPLACE INTO query_page_metadata(page_id,source_id,page_type,title,kind,event_date,format,processing_status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -10157,6 +10321,9 @@ fn write_search_documents(
                 location,
             ],
         )?;
+        // FTS5 assigns increasing rowids during this single-writer insertion.
+        // Capture the first one before any tag writes change last_insert_rowid.
+        first_row.get_or_insert_with(|| transaction.last_insert_rowid());
         for tag in &document.tags {
             for support in &tag.supports {
                 let support_json = serde_json::to_string(support)
@@ -10177,7 +10344,7 @@ fn write_search_documents(
             }
         }
     }
-    Ok(())
+    Ok(first_row)
 }
 
 fn extraction_string(value: ExtractionState) -> String {

@@ -278,3 +278,65 @@ fn incremental_text_import_matches_cold_group_graph_and_search_revisions() {
         serde_json::to_value(app.search_pages(query()).unwrap().pages).unwrap()
     );
 }
+
+#[test]
+fn initial_text_claim_and_publication_leave_unrelated_index_rows_in_place() {
+    use knowledge_garden::application::PageSearchRequest;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("collection");
+    let mut app = Application::open_with_semantic_provider(&root, Arc::new(Topics)).unwrap();
+    let input = temp.path().join("first.txt");
+    fs::write(&input, "Maya at Riverside #water.").unwrap();
+    app.import_source(&input, AcquisitionMethod::Picker)
+        .unwrap();
+    app.resume_due_semantic_jobs().unwrap();
+    let audit = rusqlite::Connection::open(root.join(".derived/lookup.sqlite")).unwrap();
+    audit
+        .execute_batch(
+            "CREATE TRIGGER retained_sources BEFORE DELETE ON sources BEGIN
+             SELECT RAISE(ABORT, 'deleted an unrelated source');
+         END;
+         CREATE TRIGGER retained_pages BEFORE DELETE ON knowledge_pages BEGIN
+             SELECT RAISE(ABORT, 'deleted an unrelated page');
+         END;",
+        )
+        .unwrap();
+    let second = temp.path().join("second.txt");
+    fs::write(&second, "Maya at Bay #fieldwork.").unwrap();
+    let source = app
+        .import_source(&second, AcquisitionMethod::Picker)
+        .unwrap();
+    let job = app.claim_due_semantic_jobs(1).unwrap().pop().unwrap();
+    let results = app
+        .search_pages(PageSearchRequest {
+            processing_status: Some("processing".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(results.pages.len(), 1);
+    assert_eq!(results.pages[0].source_id, source.info.source_id);
+    let result = Topics.form_knowledge(&job.source_text);
+    app.finish_semantic_job(job, result).unwrap();
+    let inspect = |app: &mut Application| {
+        let tagged = app
+            .search_pages(PageSearchRequest {
+                tags: vec!["fieldwork".into()],
+                processing_status: Some("complete".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(tagged.pages.len(), 1);
+        assert_eq!(tagged.pages[0].source_id, source.info.source_id);
+        serde_json::json!({
+            "tagged": tagged,
+            "graph": app.path_graph_revision().unwrap(),
+            "groups": app.collection_groups(Default::default()).unwrap()
+        })
+    };
+    let before = inspect(&mut app);
+    drop(audit);
+    drop(app);
+    fs::remove_dir_all(root.join(".derived")).unwrap();
+    let after = inspect(&mut Application::open(&root).unwrap());
+    assert_eq!(before, after);
+}
