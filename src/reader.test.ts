@@ -5144,13 +5144,11 @@ it("keeps the keyboard in a URL draft while background processing refreshes the 
   const root = document.createElement("div");
   document.body.append(root);
   const api = testApi();
-  api.openSource = vi
-    .fn()
-    .mockResolvedValue({
-      ...riverside,
-      markdown: "updated",
-      body: "# Updated report",
-    });
+  api.openSource = vi.fn().mockResolvedValue({
+    ...riverside,
+    markdown: "updated",
+    body: "# Updated report",
+  });
   dispose = await mountReader(root, api);
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "Add source" }));
