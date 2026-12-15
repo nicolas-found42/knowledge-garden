@@ -1000,11 +1000,18 @@ it("resolves ordinary vault links and media without launching an editor", () => 
   expect(knowledge.length).toBeGreaterThan(1);
   expect(indexes).toHaveLength(originals.length);
   const linked = new Set<string>();
+  const backlinks = new Map<string, Set<string>>();
+  const titles = new Map<string, string>();
   for (const file of [...knowledge, ...indexes]) {
     const markdown = readFileSync(file, "utf8");
     const boundary = markdown.indexOf("\n---\n");
     expect(boundary).toBeGreaterThan(0);
-    expect(markdown.slice(0, boundary)).toMatch(/^page_id: .+/m);
+    const properties = markdown.slice(0, boundary);
+    expect(properties).toMatch(/^page_id: .+/m);
+    expect(properties).toMatch(/^source_id: source-[a-f0-9]{64}$/m);
+    const title = properties.match(/^title: (.+)$/m)?.[1];
+    expect(title).toBeTruthy();
+    titles.set(file, title!);
     marked.walkTokens(marked.lexer(markdown.slice(boundary + 5)), (token) => {
       if (token.type !== "link" && token.type !== "image") return;
       const path = decodeURIComponent(token.href.split(/[?#]/)[0]);
@@ -1013,9 +1020,23 @@ it("resolves ordinary vault links and media without launching an editor", () => 
       expect(target.startsWith(collection + sep)).toBe(true);
       expect(statSync(target).isFile()).toBe(true);
       linked.add(target);
+      const refs = backlinks.get(target) ?? new Set<string>();
+      refs.add(file);
+      backlinks.set(target, refs);
     });
   }
-  for (const page of knowledge) expect(linked.has(page)).toBe(true);
+  const tripIndex = indexes.find((index) => titles.get(index) === "Trip")!;
+  expect(tripIndex).toBeTruthy();
+  expect(knowledge.map((page) => titles.get(page)).sort()).toEqual([
+    "Maya",
+    "Riverside",
+    "Riverside Park",
+    "V17",
+  ]);
+  for (const page of knowledge) {
+    expect(backlinks.get(page)?.has(tripIndex)).toBe(true);
+    expect(backlinks.get(tripIndex)?.has(page), titles.get(page)).toBe(true);
+  }
   const assets = [...linked]
     .filter((file) => !file.endsWith(".md"))
     .map((file) => readFileSync(file));

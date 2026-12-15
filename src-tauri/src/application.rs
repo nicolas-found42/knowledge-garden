@@ -7217,7 +7217,23 @@ impl Application {
             links.insert(key, pair.clone());
             Ok(pair)
         };
-        let mut body = format!("# {}\n\n## Facts\n", escape_heading(&header.title));
+        let mut body = format!("# {}\n", escape_heading(&header.title));
+        // A mention can form its own page without a fact or relationship
+        // to supply the usual supporting links. No version is asserted here.
+        if header.facts.is_empty()
+            && header.relationships.is_empty()
+            && trusted_pages::active(&self.root)?
+            && self
+                .page_path(&header.source_id)
+                .is_ok_and(|path| path.is_file())
+        {
+            if let Some(short_id) = header.source_id.strip_prefix("source-") {
+                body.push_str(&format!(
+                    "\n[Source page](../sources/{short_id}/index.md)\n"
+                ));
+            }
+        }
+        body.push_str("\n## Facts\n");
         for fact in &header.facts {
             let support = self.latest_support(&fact.supports)?;
             let (source_link, original_link) = support
