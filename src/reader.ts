@@ -1206,6 +1206,49 @@ export async function mountReader(
     syncBackButton();
   }
 
+  // Refreshing a page is not a navigation action. Keep open disclosures and
+  // the active control, including focus outside the article.
+  let refreshingArticle = false;
+  function refreshArticle(render: () => void) {
+    const previous = main.querySelector("article");
+    const focused = document.activeElement as HTMLElement | null;
+    const inside = main.contains(focused);
+    const scroll = previous?.scrollTop ?? 0;
+    const open = new Set(
+      Array.from(
+        main.querySelectorAll("details[open] > summary"),
+        (node) => node.textContent,
+      ),
+    );
+    refreshingArticle = true;
+    try {
+      render();
+    } finally {
+      refreshingArticle = false;
+    }
+    const article = main.querySelector("article");
+    if (!article) return;
+    main.querySelectorAll("details").forEach((details) => {
+      if (open.has(details.querySelector("summary")?.textContent ?? ""))
+        details.open = true;
+    });
+    article.scrollTop = scroll;
+    if (inside && focused) {
+      const match = Array.from(
+        main.querySelectorAll<HTMLElement>(
+          "button, a, summary, [data-focus-id]",
+        ),
+      ).find((node) =>
+        focused.dataset.focusId
+          ? node.dataset.focusId === focused.dataset.focusId
+          : node.tagName === focused.tagName &&
+            node.textContent === focused.textContent &&
+            node.getAttribute("href") === focused.getAttribute("href"),
+      );
+      (match ?? article).focus({ preventScroll: true });
+    }
+  }
+
   function showMarkdown(
     markdown: string,
     title: string,
@@ -1409,10 +1452,12 @@ export async function mountReader(
       }
     });
     main.replaceChildren(article);
-    sources.hidden = true;
-    sourcesButton.setAttribute("aria-expanded", "false");
-    persistNavigation(captureState());
-    article.focus();
+    if (!refreshingArticle) {
+      sources.hidden = true;
+      sourcesButton.setAttribute("aria-expanded", "false");
+      persistNavigation(captureState());
+      article.focus();
+    }
     return article;
   }
 
@@ -2926,15 +2971,21 @@ export async function mountReader(
       });
   });
 
+  function setUrlOpen(open: boolean) {
+    urlForm.hidden = !open;
+    addUrlButton.setAttribute("aria-expanded", String(open));
+  }
+  setUrlOpen(false);
   addUrlButton.addEventListener("click", () => {
-    urlForm.hidden = !urlForm.hidden;
+    setUrlOpen(urlForm.hidden);
     if (!urlForm.hidden) {
       urlInput.focus();
       void refreshUrlQueue();
     }
   });
   cancelUrl.addEventListener("click", () => {
-    urlForm.hidden = true;
+    setUrlOpen(false);
+    addUrlButton.focus();
     urlInput.value = "";
     message("");
   });
@@ -2950,7 +3001,7 @@ export async function mountReader(
       .then((imported) => {
         showPage(imported);
         urlInput.value = "";
-        urlForm.hidden = true;
+        setUrlOpen(false);
         message("Page retained. Linked destinations were not retrieved.");
       })
       .catch((error: unknown) => {
@@ -3187,14 +3238,30 @@ export async function mountReader(
       void loadSources(0).catch(report);
     }
   });
-  root.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") {
+  function dismissPanel(event: KeyboardEvent) {
+    if (event.key !== "Escape" || event.defaultPrevented || event.isComposing)
+      return;
+    const target = event.target as Node;
+    if (!urlForm.hidden && urlForm.contains(target)) {
+      setUrlOpen(false);
+      addUrlButton.focus();
+    } else if (
+      !setup.hidden &&
+      (setup.contains(target) || target === setupButton)
+    ) {
+      setup.hidden = true;
+      setupButton.setAttribute("aria-expanded", "false");
+      setupButton.focus();
+    } else if (!sources.hidden || sourcesNavigationPending) {
+      sourcesGeneration++;
+      sourcesNavigationPending = false;
       sources.hidden = true;
       sourcesButton.setAttribute("aria-expanded", "false");
-      if (page) main.querySelector("article")?.focus();
-      else sourcesButton.focus();
-    }
-  });
+      sourcesButton.focus();
+    } else return;
+    event.preventDefault();
+  }
+  root.addEventListener("keydown", dismissPanel);
 
   const unlisten = await api.onDrop((paths) => {
     void importPaths(paths, "drop");
@@ -3249,10 +3316,8 @@ export async function mountReader(
       if (knowledgeId) {
         const next = await api.openKnowledgePage(knowledgeId);
         if (!disposed && currentKnowledgePageId === knowledgeId) {
-          const scroll = main.querySelector("article")?.scrollTop ?? 0;
-          showKnowledgePage(next);
-          const article = main.querySelector("article");
-          if (article) article.scrollTop = scroll;
+          if (next.markdown !== currentKnowledgeMarkdown)
+            refreshArticle(() => showKnowledgePage(next));
         }
       } else if (currentView === "search" && currentSearch) {
         await runSearch(currentSearch, false);
@@ -3300,19 +3365,7 @@ export async function mountReader(
             return;
           knowledgeRefreshApplied = generation;
           if (next.markdown === currentKnowledgeMarkdown) return;
-          const scrollTop = main.querySelector("article")?.scrollTop ?? 0;
-          const focused = document.activeElement as HTMLElement | null;
-          const focusId = focused?.dataset.focusId;
-          showKnowledgePage(next);
-          const article = main.querySelector("article");
-          if (article) article.scrollTop = scrollTop;
-          if (focusId)
-            main
-              .querySelector<HTMLElement>(
-                `[data-focus-id="${CSS.escape(focusId)}"]`,
-              )
-              ?.focus({ preventScroll: true });
-          else if (focused?.isConnected) focused.focus({ preventScroll: true });
+          refreshArticle(() => showKnowledgePage(next));
         })
         .catch(async (error) => {
           if (
@@ -3414,10 +3467,6 @@ export async function mountReader(
       .then((next) => {
         if (!stillCurrent()) return;
         sourceRefreshApplied = generation;
-        const detailsWereOpen = main.querySelector("details")?.open ?? false;
-        const focusedArticle =
-          document.activeElement === main.querySelector("article");
-        const scrollTop = main.querySelector("article")?.scrollTop ?? 0;
         if (
           next.info.semantic_state === current.info.semantic_state &&
           next.info.update_status === current.info.update_status &&
@@ -3427,12 +3476,7 @@ export async function mountReader(
             current.info.knowledge_pages.length
         )
           return;
-        showPage(next);
-        const article = main.querySelector("article");
-        if (article) article.scrollTop = scrollTop;
-        const details = main.querySelector("details");
-        if (details) details.open = detailsWereOpen;
-        if (focusedArticle) article?.focus({ preventScroll: true });
+        refreshArticle(() => showPage(next));
       })
       .catch(async (error) => {
         if (!stillCurrent()) return;
@@ -3464,6 +3508,7 @@ export async function mountReader(
   return () => {
     disposed = true;
     window.clearInterval(refreshTimer);
+    root.removeEventListener("keydown", dismissPanel);
     unlisten();
     root.replaceChildren();
   };

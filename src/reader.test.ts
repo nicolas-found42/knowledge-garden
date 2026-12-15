@@ -5101,3 +5101,68 @@ it("previews a located email part from its source", async () => {
     (await screen.findByLabelText("Retained container part")).textContent,
   ).toContain("Three trees are in the garden.");
 });
+
+it("returns focus to each disclosure without losing a URL draft or stealing Escape elsewhere", async () => {
+  const root = document.createElement("div");
+  document.body.append(root);
+  const api = Object.assign(testApi(), {
+    checkLocalVisualModel: vi.fn(),
+    checkJevConnection: vi.fn(),
+  });
+  api.listSources = vi
+    .fn()
+    .mockResolvedValue({ sources: [riverside.info], next_offset: null });
+  dispose = await mountReader(root, api);
+  const user = userEvent.setup();
+  const url = screen.getByRole("button", { name: "Add URL" });
+  await user.click(url);
+  await user.keyboard("https://example.com/{Escape}");
+  expect(document.activeElement).toBe(url);
+  expect(url.getAttribute("aria-expanded")).toBe("false");
+  await user.keyboard("{Enter}");
+  expect(screen.getByDisplayValue("https://example.com/")).toBe(
+    document.activeElement,
+  );
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(document.activeElement).toBe(url);
+  for (const name of ["Processing setup", "Sources"]) {
+    const trigger = screen.getByRole("button", { name });
+    await user.click(trigger);
+    if (name === "Processing setup") await user.tab();
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(trigger);
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  }
+  const search = screen.getByRole("button", { name: "Search" });
+  search.focus();
+  await user.keyboard("{Escape}");
+  expect(document.activeElement).toBe(search);
+});
+
+it("keeps the keyboard in a URL draft while background processing refreshes the current source", async () => {
+  const interval = vi.spyOn(window, "setInterval");
+  const root = document.createElement("div");
+  document.body.append(root);
+  const api = testApi();
+  api.openSource = vi
+    .fn()
+    .mockResolvedValue({
+      ...riverside,
+      markdown: "updated",
+      body: "# Updated report",
+    });
+  dispose = await mountReader(root, api);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Add source" }));
+  await screen.findByRole("article");
+  await user.click(screen.getByRole("button", { name: "Add URL" }));
+  const input = screen.getByLabelText("Web address");
+  await user.keyboard("https://example.com/");
+  const tick = interval.mock.calls.find(
+    ([, delay]) => delay === 3000,
+  )![0] as () => void;
+  tick();
+  await screen.findByText("Updated report");
+  expect(document.activeElement).toBe(input);
+  interval.mockRestore();
+});
