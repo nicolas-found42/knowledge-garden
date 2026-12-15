@@ -2824,26 +2824,30 @@ export async function mountReader(
     // keyboard user or replace a newer result set that won the race.
     const generation = searchGeneration;
     const form = main.querySelector<HTMLFormElement>(".search-form");
-    const editing = () =>
-      form?.dataset.editing || form?.contains(document.activeElement);
-    if (editing()) return;
+    const focused = () => form?.contains(document.activeElement);
+    if (focused()) return false;
     const results = await api.searchPages(request);
     if (
       disposed ||
       generation !== searchGeneration ||
       currentView !== "search" ||
       currentSearch !== request ||
-      editing()
+      focused()
     )
-      return;
+      return false;
     const state = captureState();
-    if (state?.kind !== "search") return;
+    if (state?.kind !== "search") return false;
     const focus =
       document.activeElement?.matches(".search-result button[data-page-id]") ??
       false;
     renderSearch(results, request);
+    // Refresh the committed results but retain every unsubmitted field, even
+    // if a filter option no longer exists in the new collection snapshot.
+    if (form?.dataset.editing)
+      main.querySelector(".search-form")?.replaceWith(form);
     restoreSearchPosition(state, focus);
     syncBackButton();
+    return true;
   }
 
   async function restoreNavigation(state: NavigationState) {
@@ -3446,8 +3450,10 @@ export async function mountReader(
       const changed =
         collectionRevision !== null && status.revision !== collectionRevision;
       if (!status.complete) return;
-      collectionRevision = status.revision;
-      if (!changed) return;
+      if (!changed) {
+        collectionRevision = status.revision;
+        return;
+      }
       const knowledgeId = currentKnowledgePageId;
       if (knowledgeId) {
         const next = await api.openKnowledgePage(knowledgeId);
@@ -3456,8 +3462,11 @@ export async function mountReader(
             refreshArticle(() => showKnowledgePage(next));
         }
       } else if (currentView === "search" && currentSearch) {
-        await refreshSearch(currentSearch);
+        if (!(await refreshSearch(currentSearch))) return;
       }
+      // Only acknowledge a revision after the reader has applied it. A
+      // focused form or a superseded request leaves it for the next poll.
+      collectionRevision = status.revision;
     } catch (error) {
       report(error);
     } finally {

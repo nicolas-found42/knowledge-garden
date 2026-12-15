@@ -5207,6 +5207,18 @@ it("keeps an unfinished search and keyboard focus during a watched import", asyn
     screen.getByRole("searchbox", { name: "Words or title" }),
   ).toHaveProperty("value", "Unsubmitted Riverside");
   expect(document.activeElement).toBe(input);
+  expect(api.searchPages).toHaveBeenCalledTimes(1);
+  input.blur();
+  await vi.advanceTimersByTimeAsync(3100);
+  expect(api.searchPages).toHaveBeenCalledTimes(2);
+  expect(api.searchPages).toHaveBeenLastCalledWith(
+    expect.objectContaining({ query: "" }),
+  );
+  expect(
+    screen.getByRole("searchbox", { name: "Words or title" }),
+  ).toHaveProperty("value", "Unsubmitted Riverside");
+  await vi.advanceTimersByTimeAsync(3100);
+  expect(api.searchPages).toHaveBeenCalledTimes(2);
 });
 
 it("returns to a fresh filtered search if the last page disappeared while closed", async () => {
