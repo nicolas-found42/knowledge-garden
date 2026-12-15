@@ -8,7 +8,7 @@ Choose **Add source**, or drop a file anywhere in the window. **Sources** opens 
 
 Files are accepted even when their format cannot be interpreted. [Source processing coverage](docs/implementation/file-coverage.md) describes the supported document and media routes, their limits, and the distinction between retaining an original and understanding it. Extraction and model output can be incomplete or mistaken; inspect the linked evidence.
 
-**Pivot in progress:** migration and removal safety, large-source processing, and final application acceptance are still being completed. Do not use this development checkout to migrate or remove sources from a valuable collection until those gates pass. See [the acceptance matrix](docs/pivot-acceptance.md).
+**Pivot in progress:** migration and removal safety, large-source processing, and final application acceptance are still being completed. Do not use this development checkout to migrate or remove sources from a valuable collection until those gates pass. See [the acceptance matrix](docs/pivot-acceptance.md) and [release evidence and remaining checks](docs/release-verification.md).
 
 ## Run and build
 
