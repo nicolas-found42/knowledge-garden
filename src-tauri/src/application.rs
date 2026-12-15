@@ -637,6 +637,10 @@ pub struct Application {
     meaning_search_status: String,
     watch_readers: HashMap<String, fs::ReadDir>,
     watch_cursor: usize,
+    recent_revision: Option<String>,
+    semantic_scan: WorkScan,
+    visual_scan: WorkScan,
+    audio_scan: WorkScan,
     collection_scan: Option<reconciliation::Scan>,
     collection_reconcile_pending: bool,
     #[cfg(test)]
@@ -805,6 +809,43 @@ fn initialize_collection_index(index: &Connection) -> Result<()> {
         )?;
     index.execute_batch(boolean::SCHEMA)?;
     Ok(())
+}
+
+// These are scheduling hints only. Leases and results stay in the source
+// records. Reopening the application always starts a fresh directory walk.
+#[derive(Default)]
+struct WorkScan {
+    entries: Option<fs::ReadDir>,
+}
+
+const SOURCE_PROBES_PER_TURN: usize = 32;
+
+impl WorkScan {
+    // Resume after the last probe, including when the caller filled its job
+    // budget mid-directory. Wrap at most once and never claim a source twice.
+    fn next(
+        &mut self,
+        root: &Path,
+        seen: &mut HashSet<std::ffi::OsString>,
+    ) -> Result<Option<fs::DirEntry>> {
+        if seen.len() >= SOURCE_PROBES_PER_TURN {
+            return Ok(None);
+        }
+        let continuing = self.entries.is_some();
+        if !continuing {
+            self.entries = Some(fs::read_dir(root.join("sources"))?);
+        }
+        let mut entry = self.entries.as_mut().unwrap().next().transpose()?;
+        if continuing && entry.is_none() {
+            self.entries = Some(fs::read_dir(root.join("sources"))?);
+            entry = self.entries.as_mut().unwrap().next().transpose()?;
+        }
+        if entry.as_ref().is_none_or(|e| !seen.insert(e.file_name())) {
+            self.entries = None;
+            return Ok(None);
+        }
+        Ok(entry)
+    }
 }
 
 impl Application {
@@ -1154,6 +1195,10 @@ impl Application {
             meaning_search_status: "Startup recovery is pending.".into(),
             watch_readers: HashMap::new(),
             watch_cursor: 0,
+            recent_revision: None,
+            semantic_scan: WorkScan::default(),
+            visual_scan: WorkScan::default(),
+            audio_scan: WorkScan::default(),
             _lock: CollectionLock(lock),
         };
         if !pending {
@@ -2295,6 +2340,7 @@ impl Application {
             existing.info.provider_availability = None;
             self.write_source_page(&mut existing)?;
             self.index_page(&existing.info)?;
+            self.recent_revision = Some(source_id.clone());
             return self.open_source(&source_id);
         }
         let web_result = if method == AcquisitionMethod::Url && format == "html" {
@@ -3357,19 +3403,38 @@ impl Application {
         self.require_integrity_recovered()?;
         self.recover_pending_publications()?;
         self.recover_source_removals()?;
-        self.discover_visual_jobs()?;
         let mut due = Vec::new();
-        for entry in fs::read_dir(self.root.join("sources"))? {
-            if due.len() >= max_jobs {
-                break;
-            }
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let Some(mut page) = self.readable_source_entry(&entry) else {
-                continue;
+        let mut seen = HashSet::new();
+        // The worker claims two jobs. Reserve at most one for a recent change,
+        // always leaving capacity for the older directory backlog.
+        let recent = if max_jobs > 1 {
+            self.recent_revision.take()
+        } else {
+            None
+        };
+        let mut priority = recent.as_deref();
+        while due.len() < max_jobs {
+            let mut page = if let Some(id) = priority.take() {
+                let Ok(page) = self.open_source(id) else {
+                    continue;
+                };
+                page
+            } else {
+                let Some(entry) = self.semantic_scan.next(&self.root, &mut seen)? else {
+                    break;
+                };
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let Some(page) = self.readable_source_entry(&entry) else {
+                    continue;
+                };
+                if Some(page.info.source_id.as_str()) == recent.as_deref() {
+                    continue;
+                }
+                page
             };
+            self.discover_visual_jobs(&mut page)?;
             let policy = self.semantic_provider.policy_revision();
             let unsupported_prose = page.info.semantic_error.as_deref().is_some_and(|error| {
                 error.starts_with("No supported event identity or acquired reference was found")
@@ -5000,8 +5065,8 @@ impl Application {
         self.recover_pending_publications()?;
         let now = now_millis()? as u64;
         let mut candidate = None;
-        for entry in fs::read_dir(self.root.join("sources"))? {
-            let entry = entry?;
+        let mut seen = HashSet::new();
+        while let Some(entry) = self.audio_scan.next(&self.root, &mut seen)? {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
@@ -13562,5 +13627,41 @@ mod startup_url_recovery_tests {
             assert_eq!(record.state, "pending");
             assert_eq!(record.attempts, 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod work_scan_tests {
+    use super::*;
+    #[test]
+    fn maintenance_resumes_after_a_full_turn_and_after_a_single_claim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = tmp.path().join("sources");
+        fs::create_dir(&sources).unwrap();
+        for i in 0..SOURCE_PROBES_PER_TURN * 3 {
+            fs::create_dir(sources.join(i.to_string())).unwrap();
+        }
+        let mut scan = WorkScan::default();
+        let mut all = HashSet::new();
+        for budget in [
+            1,
+            SOURCE_PROBES_PER_TURN,
+            SOURCE_PROBES_PER_TURN,
+            SOURCE_PROBES_PER_TURN - 1,
+        ] {
+            let mut seen = HashSet::new();
+            for _ in 0..budget {
+                let entry = scan.next(tmp.path(), &mut seen).unwrap().unwrap();
+                assert!(all.insert(entry.file_name()));
+            }
+            if budget == SOURCE_PROBES_PER_TURN {
+                assert!(scan.next(tmp.path(), &mut seen).unwrap().is_none());
+            }
+        }
+        assert_eq!(all.len(), SOURCE_PROBES_PER_TURN * 3);
+        assert!(scan
+            .next(tmp.path(), &mut HashSet::new())
+            .unwrap()
+            .is_some());
     }
 }

@@ -3,7 +3,7 @@
 use knowledge_garden::application::{Application, PageSearchRequest};
 use knowledge_garden::extraction::LocalExtractor;
 use knowledge_garden::semantic::{
-    EvidenceDraft, FactDraft, KnowledgeDraft, ProviderError, SemanticProvider,
+    EntityDraft, EvidenceDraft, FactDraft, KnowledgeDraft, ProviderError, SemanticProvider,
 };
 use serde_json::json;
 use std::fs;
@@ -26,14 +26,19 @@ impl SemanticProvider for RecordedWorkloadProvider {
             quote: quote.into(),
             byte_start: start,
             byte_end: start + quote.len(),
-            origin: "recorded_workload".into(),
+            origin: "observed".into(),
             qualifier: None,
             offset_basis: None,
             source_location: None,
         };
         Ok(KnowledgeDraft {
+            entities: vec![EntityDraft {
+                kind: "event".into(),
+                label: quote.into(),
+                evidence: evidence.clone(),
+            }],
             facts: vec![FactDraft {
-                subject: "Bulk report".into(),
+                subject: quote.into(),
                 property: "line".into(),
                 value: quote.chars().take(80).collect(),
                 evidence,
@@ -44,27 +49,28 @@ impl SemanticProvider for RecordedWorkloadProvider {
     }
 }
 
-fn peak_rss_bytes() -> u64 {
-    let output = std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output();
-    output
-        .ok()
-        .and_then(|output| String::from_utf8(output.stdout).ok())
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .map(|kilobytes| kilobytes * 1024)
-        .unwrap_or(0)
+fn peak_rss_bytes() -> std::io::Result<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the supplied record on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let peak = unsafe { usage.assume_init() }.ru_maxrss as u64;
+    Ok(if cfg!(target_os = "macos") {
+        peak
+    } else {
+        peak * 1024
+    })
 }
 
-struct Corpus {
-    root: PathBuf,
-    files: Vec<PathBuf>,
+fn percentile(samples: &[u128], p: usize) -> u128 {
+    samples[(samples.len() * p).div_ceil(100) - 1]
 }
 
 /// Mixed sizes so a single large file cannot dominate the throughput figure.
-fn build_corpus(root: &Path, files: usize) -> Result<Corpus, Box<dyn std::error::Error>> {
+fn build_corpus(root: &Path, files: usize) -> Result<u64, Box<dyn std::error::Error>> {
     fs::create_dir_all(root)?;
-    let mut paths = Vec::with_capacity(files);
+    let mut bytes = 0;
     for index in 0..files {
         let lines = match index % 10 {
             0 => 400,
@@ -78,13 +84,11 @@ fn build_corpus(root: &Path, files: usize) -> Result<Corpus, Box<dyn std::error:
                 "Observation {index}-{line} at Riverside; measurement {line} recorded for the bulk workload.\n"
             ));
         }
-        fs::write(&path, body)?;
-        paths.push(path);
+        use std::io::Write;
+        fs::File::create_new(path)?.write_all(body.as_bytes())?;
+        bytes += body.len() as u64;
     }
-    Ok(Corpus {
-        root: root.to_path_buf(),
-        files: paths,
-    })
+    Ok(bytes)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -100,27 +104,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("the workload requires an empty collection".into());
     }
 
-    let corpus = build_corpus(&incoming, files)?;
-    let corpus_bytes: u64 = corpus
-        .files
-        .iter()
-        .filter_map(|path| fs::metadata(path).ok())
-        .map(|metadata| metadata.len())
-        .sum();
+    if files == 0 || (incoming.exists() && fs::read_dir(&incoming)?.next().is_some()) {
+        return Err("provide a positive count and an empty corpus directory".into());
+    }
+    fs::create_dir_all(&collection)?;
+    fs::create_dir_all(&incoming)?;
+    let collection = collection.canonicalize()?;
+    let incoming = incoming.canonicalize()?;
+    if collection.starts_with(&incoming) || incoming.starts_with(&collection) {
+        return Err("use separate collection and corpus directories".into());
+    }
+    let corpus_bytes = build_corpus(&incoming, files)?;
 
     let mut app = Application::open_with_providers(
         &collection,
         Arc::new(RecordedWorkloadProvider),
         Arc::new(LocalExtractor),
     )?;
-    app.watch_directory(&corpus.root)?;
+    app.watch_directory(&incoming)?;
 
     let import_started = Instant::now();
     let mut turns = 0u32;
     let mut navigation_samples = Vec::new();
-    let mut searched_sources: Vec<String> = Vec::new();
+    let mut searches = Vec::new();
+    let mut opens = Vec::new();
+    let mut workers = Vec::new();
     loop {
         turns += 1;
+        let worker = Instant::now();
         app.reconcile_watched_directories(4)?;
         app.resume_due_semantic_jobs()?;
         let watch = app
@@ -128,26 +139,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into_iter()
             .next()
             .ok_or("the watched directory disappeared")?;
-        // Every turn, do what a reader does while the import runs: search, then
-        // open the most recent processed source. Both are timed individually.
+        workers.push(worker.elapsed().as_micros());
+        if watch.state == "unavailable" {
+            return Err(format!("watch failed: {:?}", watch.detail).into());
+        }
         let search_started = Instant::now();
         let results = app.search_pages(PageSearchRequest {
             query: "Riverside".into(),
             ..PageSearchRequest::default()
         })?;
-        navigation_samples.push(search_started.elapsed());
+        searches.push(search_started.elapsed().as_micros());
         if let Some(page) = results.pages.first() {
-            if !searched_sources.iter().any(|id| id == &page.source_id) {
-                let open_started = Instant::now();
-                app.open_source(&page.source_id)?;
-                navigation_samples.push(open_started.elapsed());
-                searched_sources.push(page.source_id.clone());
-            }
+            let open_started = Instant::now();
+            app.open_source(&page.source_id)?;
+            opens.push(open_started.elapsed().as_micros());
+            navigation_samples.push(search_started.elapsed().as_micros());
         }
         if watch.state != "scanning" && watch.processed_files >= files as u64 {
             break;
         }
-        if turns > 100_000 {
+        if turns as usize > files.saturating_mul(2).saturating_add(100) {
             return Err("the watched import did not finish".into());
         }
     }
@@ -157,6 +168,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut offset = 0usize;
     loop {
         let page = app.list_sources(offset)?;
+        for summary in &page.sources {
+            let source = app.open_source(&summary.source_id)?;
+            if source.info.semantic_state != "complete" || source.knowledge_pages.is_empty() {
+                return Err(format!(
+                    "{} failed to publish: {} {:?}",
+                    source.info.title, source.info.semantic_state, source.info.semantic_error
+                )
+                .into());
+            }
+        }
         sources += page.sources.len();
         match page.next_offset {
             Some(next) => offset = next,
@@ -189,13 +210,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let revised_source =
         revised_source.ok_or("the corpus source is missing from the collection")?;
-    let revision_path = corpus.root.join(format!("{revision_name}.txt"));
+    let revision_path = incoming.join(format!("{revision_name}.txt"));
     let mut revised = fs::read_to_string(&revision_path)?;
     revised.push_str("Revision two records a newer observation for the same report.\n");
     fs::write(&revision_path, revised)?;
     let update_started = Instant::now();
     let mut versions = 0usize;
-    for _ in 0..20_000 {
+    for _ in 0..files.saturating_add(100) {
         app.reconcile_watched_directories(4)?;
         versions = app.open_source(&revised_source)?.info.versions_seen.len();
         if versions >= 2 {
@@ -211,20 +232,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.rebuild_index()?;
     let rebuild_elapsed = rebuild_started.elapsed();
 
-    let mut sorted = navigation_samples.clone();
-    sorted.sort();
-    let percentile = |p: usize| -> u128 {
-        if sorted.is_empty() {
-            return 0;
-        }
-        sorted[(sorted.len() - 1) * p / 100].as_micros()
-    };
-    let search_only: Vec<u128> = navigation_samples
-        .iter()
-        .take(navigation_samples.len() / 2)
-        .map(|value| value.as_micros())
-        .collect();
-
+    if opens.is_empty() {
+        return Err("No searchable page was opened during the workload".into());
+    }
+    navigation_samples.sort_unstable();
+    opens.sort_unstable();
+    searches.sort_unstable();
+    workers.sort_unstable();
     let record = json!({
         "files": files,
         "corpus_bytes": corpus_bytes,
@@ -233,12 +247,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "bytes_per_second": corpus_bytes as f64 / import_elapsed.as_secs_f64(),
         "worker_turns": turns,
         "concurrent_navigation_samples": navigation_samples.len(),
-        "concurrent_navigation_p50_us": percentile(50),
-        "concurrent_navigation_p95_us": percentile(95),
-        "concurrent_search_samples": search_only.len(),
+        "concurrent_navigation_p50_us": percentile(&navigation_samples,50),
+        "concurrent_navigation_p95_us": percentile(&navigation_samples,95),
+        "concurrent_search_samples": searches.len(),
+        "search_p95_us": percentile(&searches,95),
+        "open_p95_us": percentile(&opens,95),
+        "worker_p50_us": percentile(&workers,50),
+        "worker_p95_us": percentile(&workers,95),
         "incremental_update_seconds": update_elapsed.as_secs_f64(),
-        "cold_rebuild_seconds": rebuild_elapsed.as_secs_f64(),
-        "peak_rss_bytes": peak_rss_bytes(),
+        "index_refresh_seconds": rebuild_elapsed.as_secs_f64(),
+        "peak_rss_bytes": peak_rss_bytes()?,
         "hardware": {
             "model": command("sysctl", &["-n", "hw.model"]),
             "memory_bytes": command("sysctl", &["-n", "hw.memsize"]),

@@ -6,6 +6,13 @@ It drives only the public `Application` boundary: it creates a mixed-size corpus
 the directory, and then alternates one bounded worker turn with the reader operations a
 person performs during a large import.
 
+Each maintenance queue examines at most 32 directory entries per call. Audio,
+visual interpretation and semantic processing keep independent directory cursors.
+A two-job semantic turn checks the latest changed source separately and leaves
+room for the directory backlog. These hints are disposable. Restart reconstructs
+work from the retained source versions. Visual work is discovered on the same
+page before semantic eligibility is decided.
+
 ## What it measures
 
 One run prints one JSON record:
@@ -15,15 +22,17 @@ One run prints one JSON record:
 | `files`, `corpus_bytes`                                                                         | Corpus size and total on-disk bytes                                                    |
 | `import_seconds`, `sources_per_second`, `bytes_per_second`                                      | Discovery, copy, extraction, and indexing through the watched workflow                 |
 | `worker_turns`                                                                                  | Bounded turns consumed by the import                                                   |
-| `concurrent_navigation_samples`, `concurrent_navigation_p50_us`, `concurrent_navigation_p95_us` | Timed keyword search and source opens issued between turns while the import still runs |
+| `concurrent_navigation_samples`, `concurrent_navigation_p50_us`, `concurrent_navigation_p95_us` | End-to-end keyword search plus first source open, interleaved between worker turns |
 | `incremental_update_seconds`                                                                    | Time from rewriting one processed source to its second retained version                |
-| `cold_rebuild_seconds`                                                                          | `rebuild_index` over the finished collection                                           |
-| `peak_rss_bytes`                                                                                | Resident set size read from `ps` at the end of the run                                 |
+| `index_refresh_seconds`                                                                          | `rebuild_index` over the finished collection                                           |
+| `peak_rss_bytes`                                                                                | Process high-water mark from getrusage, excluding helpers                                 |
 | `hardware`, `build_profile`                                                                     | Recorded so a result is never separated from its machine                               |
 
-The harness fails rather than reporting partial evidence: it requires an empty
-collection, the full source count after import, and a second retained version of the
-revised source.
+The report also separates search and open p95 from worker p50 and p95.
+The harness requires separate empty input and collection directories and creates
+each file exclusively. It checks semantic publication and a second retained
+version. Timing an index refresh does not measure cold startup. Only a run that
+discards the disposable stores and reopens can measure a cold rebuild.
 
 ## Running it
 
