@@ -129,13 +129,8 @@ jobs:
         # Debug still exercises Tauri bundling and resource inclusion, and reuses
         # the tested Cargo profile on the standard runner. No release signing.
         run: npm run tauri -- build --debug --ci --no-sign --bundles app -- --locked
-      - name: Verify bundled resources
-        run: |
-          resources="src-tauri/target/debug/bundle/macos/Knowledge Garden.app/Contents/Resources"
-          test -s "$resources/meaning/model.onnx"
-          test -s "$resources/meaning/manifest.json"
-          test -s "$resources/audio/ggml-large-v3-turbo.bin"
-          test -x "$resources/audio/whisper-cli"
+      - name: Verify packaged assets and Apple Silicon runtime dependencies
+        run: python3 scripts/verify-macos-bundle.py "src-tauri/target/debug/bundle/macos/Knowledge Garden.app"
       - name: Save native cache even after a test failure
         if: ${{ !cancelled() && steps.cargo-cache.outputs.cache-hit != 'true' && steps.rust-lint.outcome == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

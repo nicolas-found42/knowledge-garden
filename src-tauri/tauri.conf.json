@@ -28,6 +28,7 @@
     "active": true,
     "externalBin": ["binaries/kg-container-helper", "binaries/kg-mime-unit"],
     "targets": ["app"],
+    "macOS": { "minimumSystemVersion": "26.0" },
     "resources": {
       "resources/meaning/*": "meaning/",
       "resources/audio/*": "audio/",
