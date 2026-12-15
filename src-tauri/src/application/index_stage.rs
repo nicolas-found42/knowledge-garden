@@ -21,8 +21,9 @@ impl PageInventory {
         let tx = db.transaction()?;
         {
             let mut insert = tx.prepare("INSERT INTO candidates VALUES (?1, ?2)")?;
+            // Recovery can reopen a collection after controlled shutdown.
+            // Only extraction and provider work require a running helper pool.
             app.visit_knowledge_candidates(|path| {
-                app.ensure_running()?;
                 if let Ok(header) = read_knowledge_header(&path) {
                     insert.execute(params![path.as_os_str().as_bytes(), header.page_id])?;
                 }
