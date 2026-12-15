@@ -29,6 +29,9 @@ One run prints one JSON record:
 | `hardware`, `build_profile`                                                                     | Recorded so a result is never separated from its machine                               |
 
 The report also separates search and open p95 from worker p50 and p95.
+`watch_seconds` sums the time in watched reconciliation, including local
+indexing. `semantic_seconds` sums semantic claims, the recorded provider and
+publication. The remainder includes reader calls and progress probes.
 The harness requires separate empty input and collection directories and creates
 each file exclusively. It checks semantic publication and a second retained
 version. Timing an index refresh does not measure cold startup. Only a run that
@@ -66,9 +69,11 @@ time spent on interleaved reader calls. The harness does not measure actual
 window input delay, cloud refinement or canvas rendering.
 
 Fresh text inputs update their own source, acquisition, activity and search
-records in one transaction. An existing identity or a staged extraction uses
-the full reconciliation path. Revision hashing, semantic publication and
-embedding synchronization still have collection-wide costs.
+records in one transaction. A first claim, offline response and unshared
+first publication can update just the affected records. Missing row mappings,
+replacements, sharing and staged extraction fall back to full reconciliation.
+Revision hashing, page identity resolution and saving the vector file still
+have collection-wide costs.
 
 ## Budgets
 
@@ -90,6 +95,29 @@ the local meaning model enabled on a busy 48 GiB Mac. All 72 facts passed the
 support check. Import took 13.97 s, a revision took 1.76 s, normal restart took
 1.75 s and a cold rebuild took 5.13 s. The four interleaved navigation samples
 are insufficient to estimate a user-facing latency distribution.
+
+The [40-report observations](bulk-import-40.json) compare the release
+example at `901f1b2` with incremental first publication, direct FTS row
+lookup and incremental embedding lookup on the same Mac. Both runs used
+the same local model, published 480 supported facts, updated a source and
+passed the cold recovery check. The 21 navigation samples in each run
+measure interleaved application calls. They exclude queueing for the
+background worker lock and desktop rendering.
+
+| Measurement | Before | Incremental |
+| --- | ---: | ---: |
+| Import, seconds | 58.52 | 26.57 |
+| Worker turn p95, seconds | 7.40 | 3.12 |
+| Search and open p95, ms | 55.58 | 50.53 |
+| Update, seconds | 1.92 | 1.99 |
+| Normal restart, seconds | 2.85 | 2.67 |
+| Cold rebuild, seconds | 13.90 | 13.81 |
+| Peak RSS, MiB | 673.2 | 668.0 |
+
+The incremental run spent 11.85 s on watch work and 13.85 s on semantics.
+A separate run with meaning disabled spent 2.18 s and 12.20 s respectively.
+These are single observations on a shared host. Do not extrapolate to
+the target collection or infer an improvement in updates or rebuilds.
 
 No accepted result exists yet. Two 60-file runs on a loaded 48 GiB Apple Silicon host
 gave 5.69 and 2.85 sources per second, a 2x spread larger than any effect the workload

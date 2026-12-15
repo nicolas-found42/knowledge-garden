@@ -790,6 +790,9 @@ fn initialize_collection_index(index: &Connection) -> Result<()> {
                  date_start TEXT, date_end TEXT, entry TEXT NOT NULL
              );
              CREATE INDEX IF NOT EXISTS timeline_dates ON timeline_entries(date_meaning, date_start, date_end, entry_id);
+             CREATE TABLE IF NOT EXISTS search_rowids (
+                 page_id TEXT PRIMARY KEY, fts_rowid INTEGER NOT NULL
+             ) WITHOUT ROWID;
              CREATE VIRTUAL TABLE IF NOT EXISTS page_search USING fts5(
                  page_id UNINDEXED,
                  source_id UNINDEXED,
@@ -2904,25 +2907,11 @@ impl Application {
     }
 
     fn knowledge_path(&self, page_id: &str) -> Result<PathBuf> {
-        for path in self.knowledge_paths()? {
-            if read_knowledge_header(&path)?.page_id == page_id {
-                return Ok(path);
-            }
-        }
-        if self
-            .all_knowledge_candidates()?
-            .iter()
-            .any(|path| read_knowledge_header(path).is_ok_and(|header| header.page_id == page_id))
-        {
-            return Err(GardenError::Invalid(format!(
-                "Knowledge identity {page_id} is ambiguous; original files remain preserved."
-            )));
-        }
-        let canonical = self.root.join("pages").join(format!("{page_id}.md"));
-        if canonical.exists() {
-            return Err(GardenError::Invalid(format!("Knowledge identity {page_id} is malformed or ambiguous; original files remain preserved.")));
-        }
-        Ok(canonical)
+        // Reuse the same ambiguity and malformed-file checks as a batch,
+        // including moved pages, without a second scan for missing IDs.
+        self.publication_paths(std::iter::once(page_id.to_owned()))?
+            .remove(page_id)
+            .ok_or_else(|| GardenError::Invalid("Missing knowledge path.".into()))
     }
 
     /// Cheap freshness check; reads one index row rather than restarting traversal.
@@ -4767,6 +4756,15 @@ impl Application {
         }
         if self.staged_publication.is_empty() && self.staged_originals.is_empty() {
             self.write_source_page(&mut page)?;
+            // A provider outage changes the initial lease and retry deadline
+            // only. Keep unrelated pages searchable while this source waits.
+            if initial
+                && page.info.current_version_id.is_none()
+                && matches!(page.info.semantic_state.as_str(), "pending" | "failed")
+                && self.index_first_text_projection(&page.info, false)?
+            {
+                return Ok(());
+            }
         } else {
             let markdown = serialize_page(&page.info, &page.body)?;
             self.staged_publication
@@ -9190,6 +9188,7 @@ impl Application {
         }
         transaction.execute("DELETE FROM sources", [])?;
         transaction.execute("DELETE FROM page_search", [])?;
+        transaction.execute("DELETE FROM search_rowids", [])?;
         transaction.execute("DELETE FROM query_page_metadata", [])?;
         transaction.execute("DELETE FROM page_tags", [])?;
         transaction.execute("DELETE FROM source_origins", [])?;
@@ -9440,8 +9439,19 @@ impl Application {
         if !publishing {
             let status = processing_status(info);
             let changed = transaction.execute(
-                "UPDATE page_search SET processing_status=?1 WHERE page_id=?2 AND source_id=?3 AND processing_status='pending'",
-                params![status, info.page_id, info.source_id],
+                "UPDATE page_search SET processing_status=?1
+                 WHERE rowid=(SELECT fts_rowid FROM search_rowids WHERE page_id=?2)
+                 AND page_id=?2 AND source_id=?3 AND processing_status=?4",
+                params![
+                    status,
+                    info.page_id,
+                    info.source_id,
+                    if status == "processing" {
+                        "pending"
+                    } else {
+                        "processing"
+                    }
+                ],
             )?;
             if changed != 1 {
                 return Ok(false);
@@ -9479,7 +9489,13 @@ impl Application {
                 return Ok(false);
             }
             transaction.execute_batch("DROP TABLE rebuild_page_paths;")?;
-            transaction.execute("DELETE FROM page_search WHERE page_id=?1", [&info.page_id])?;
+            if transaction.execute(
+                "DELETE FROM page_search WHERE rowid=(SELECT fts_rowid FROM search_rowids WHERE page_id=?1)
+                 AND page_id=?1 AND source_id=?2",
+                params![info.page_id,info.source_id],
+            )? != 1 {
+                return Ok(false);
+            }
             collection::index_source(&transaction, info)?;
             first_new_row = write_search_documents(&transaction, &documents)?;
         }
@@ -10323,7 +10339,12 @@ fn write_search_documents(
         )?;
         // FTS5 assigns increasing rowids during this single-writer insertion.
         // Capture the first one before any tag writes change last_insert_rowid.
-        first_row.get_or_insert_with(|| transaction.last_insert_rowid());
+        let row_id = transaction.last_insert_rowid();
+        first_row.get_or_insert(row_id);
+        transaction.execute(
+            "INSERT OR REPLACE INTO search_rowids(page_id,fts_rowid) VALUES (?1,?2)",
+            params![document.page_id, row_id],
+        )?;
         for tag in &document.tags {
             for support in &tag.supports {
                 let support_json = serde_json::to_string(support)

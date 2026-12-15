@@ -152,6 +152,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut searches = Vec::new();
     let mut opens = Vec::new();
     let mut workers = Vec::new();
+    let mut watch_time = std::time::Duration::ZERO;
+    let mut semantic_time = std::time::Duration::ZERO;
     let mut expansions = Vec::new();
     let mut watch_complete = false;
     loop {
@@ -159,8 +161,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let worker = Instant::now();
         if !watch_complete {
             app.reconcile_watched_directories(4)?;
+            watch_time += worker.elapsed();
         }
+        let semantic = Instant::now();
         app.resume_due_semantic_jobs()?;
+        semantic_time += semantic.elapsed();
         let watch = app
             .list_watched_directories()?
             .into_iter()
@@ -375,6 +380,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "sources_per_second": files as f64 / import_elapsed.as_secs_f64(),
         "bytes_per_second": corpus_bytes as f64 / import_elapsed.as_secs_f64(),
         "worker_turns": turns,
+        "watch_seconds": watch_time.as_secs_f64(),
+        "semantic_seconds": semantic_time.as_secs_f64(),
         "concurrent_navigation_samples": navigation_samples.len(),
         "concurrent_navigation_p50_us": percentile(&navigation_samples,50),
         "concurrent_navigation_p95_us": percentile(&navigation_samples,95),

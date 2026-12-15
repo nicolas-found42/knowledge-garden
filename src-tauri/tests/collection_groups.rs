@@ -340,3 +340,49 @@ fn initial_text_claim_and_publication_leave_unrelated_index_rows_in_place() {
     let after = inspect(&mut Application::open(&root).unwrap());
     assert_eq!(before, after);
 }
+
+#[test]
+fn offline_initial_text_preserves_search_rows_and_rebuilds_to_the_same_status() {
+    use knowledge_garden::{application::PageSearchRequest, semantic::ProviderAvailability};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("collection");
+    let mut app = Application::open_with_semantic_provider(&root, Arc::new(Topics)).unwrap();
+    let input = temp.path().join("pending.txt");
+    fs::write(&input, "Maya at Riverside #water.").unwrap();
+    let source = app
+        .import_source(&input, AcquisitionMethod::Picker)
+        .unwrap();
+    let job = app.claim_due_semantic_jobs(1).unwrap().pop().unwrap();
+    let audit = rusqlite::Connection::open(root.join(".derived/lookup.sqlite")).unwrap();
+    audit
+        .execute_batch(
+            "CREATE TRIGGER no_rebuild BEFORE DELETE ON sources BEGIN
+        SELECT RAISE(ABORT, 'an offline retry rebuilt the collection');
+    END;",
+        )
+        .unwrap();
+    app.finish_semantic_job(
+        job,
+        Err(ProviderError::unavailable(
+            "offline".into(),
+            ProviderAvailability::Network,
+        )),
+    )
+    .unwrap();
+    let inspect = |app: &mut Application| {
+        let results = app
+            .search_pages(PageSearchRequest {
+                processing_status: Some("pending".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(results.pages.len(), 1);
+        assert_eq!(results.pages[0].source_id, source.info.source_id);
+        serde_json::json!({"results":results,"revision":app.path_graph_revision().unwrap()})
+    };
+    let before = inspect(&mut app);
+    drop(audit);
+    drop(app);
+    fs::remove_dir_all(root.join(".derived")).unwrap();
+    assert_eq!(before, inspect(&mut Application::open(&root).unwrap()));
+}
